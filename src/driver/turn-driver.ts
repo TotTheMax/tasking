@@ -268,7 +268,8 @@ export function diffMessagesToEvents(
         tokensCounted = true;
       }
     }
-    contextTokens = Math.max(contextTokens, messageContextTokens(message));
+    const messageContext = messageContextTokens(message);
+    if (messageContext > 0) contextTokens = messageContext;
     if (added > 0) {
       const time = message.time as Record<string, number>;
       if (typeof time.completed === "number") lastActivityAt = time.completed;
@@ -307,6 +308,7 @@ export interface TurnDriverOptions {
   onPermissionReply?: (requestID: string, decision: PermissionDecision) => void;
   onWaitingForApproval?: (waiting: boolean) => void;
   onResolvedModel?: (model: ResolvedModel) => void;
+  onContextTokens?: (tokens: number) => void;
   onAnchorLost?: () => void;
   signal?: AbortSignal;
 }
@@ -566,7 +568,10 @@ export async function runTurn(opts: TurnDriverOptions): Promise<TurnResult> {
         usage.input_tokens += diff.usage.input_tokens;
         usage.output_tokens += diff.usage.output_tokens;
         usage.total_tokens += diff.usage.total_tokens;
-        contextTokens = Math.max(contextTokens, diff.contextTokens);
+        if (diff.contextTokens > 0 && diff.contextTokens !== contextTokens) {
+          contextTokens = diff.contextTokens;
+          opts.onContextTokens?.(contextTokens);
+        }
       } else {
         pollsSinceFetch += 1;
       }

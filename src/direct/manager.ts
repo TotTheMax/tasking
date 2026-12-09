@@ -2479,6 +2479,12 @@ export class DirectSessionManager {
           rt.waitingApproval = waiting;
           rt.waitingSince = waiting ? Date.now() : null;
         },
+        onContextTokens: (tokens) => {
+          if (tokens > 0 && tokens !== rt.contextTokens) {
+            rt.contextTokens = tokens;
+            this.scheduleFlush(session.root_id);
+          }
+        },
         onAnchorLost: () => {
           this.deps.logger.warn(
             "direct turn anchor lost; settling by session idle / baseline output",
@@ -2515,7 +2521,7 @@ export class DirectSessionManager {
       return buildOutcome("interrupted", "session ended");
     }
     rt.postureOpen = result.postureOpened;
-    if (result.contextTokens !== undefined && result.contextTokens > rt.contextTokens) {
+    if (result.contextTokens !== undefined && result.contextTokens > 0) {
       rt.contextTokens = result.contextTokens;
     }
     if (isFirstTurn || result.agentSwitched !== false) {

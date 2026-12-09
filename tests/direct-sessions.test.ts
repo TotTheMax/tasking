@@ -163,6 +163,7 @@ type SpawnCall = {
   cwd: string;
   request: import("../../src/direct/driver.js").DirectTurnRequest;
   onEvent?: (evt: TurnDriverEvent) => void;
+  onContextTokens?: (tokens: number) => void;
   signal?: AbortSignal;
 };
 
@@ -191,6 +192,7 @@ class FakeRunner {
       request,
       signal: request.signal,
       onEvent: request.onEvent,
+      onContextTokens: request.onContextTokens,
     });
     return new Promise<DirectTurnOutcome>((resolve) => {
       this.resolvers.push(resolve);
@@ -4290,6 +4292,66 @@ describe("DirectSessionManager agent/model override takes effect on the next tur
     const last = feishu.updates.at(-1) ?? feishu.cards.at(-1);
     const header = last ? JSON.stringify(last.card) : "";
     expect(header).toContain("ctx ≈660.0k");
+  });
+
+  it("lowers the context marker when compaction shrinks the live context", async () => {
+    const feishu = new FakeFeishu();
+    let turn = 0;
+    const driver = async () => {
+      turn += 1;
+      return {
+        status: "succeeded" as const,
+        sessionId: `ses_compact_${turn}`,
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        error: null,
+        postureOpened: false,
+        contextTokens: turn === 1 ? 855_600 : 120_000,
+      };
+    };
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => directConfig({ verbosity: "detailed" }),
+      logger: fakeLogger(),
+      turnDriver: driver as never,
+    });
+    await mgr.handleIntakeMessage(msg({ message_id: "om_compact1", text: "/chat tasking 干活" }));
+    await mgr.whenIdle();
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_compact2",
+        root_id: "om_compact1",
+        text: "继续",
+        create_time: "1700000100",
+      }),
+    );
+    await mgr.whenIdle();
+    const last = feishu.updates.at(-1) ?? feishu.cards.at(-1);
+    const header = last ? JSON.stringify(last.card) : "";
+    expect(header).toContain("ctx ≈120.0k");
+    expect(header).not.toContain("855.6k");
+  });
+
+  it("adopts a live context callback mid-turn", async () => {
+    const feishu = new FakeFeishu();
+    const runner = new FakeRunner();
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => directConfig({ verbosity: "detailed" }),
+      logger: fakeLogger(),
+      turnDriver: runner.spawn,
+    });
+    await mgr.handleIntakeMessage(msg({ message_id: "om_live_ctx", text: "/chat tasking 干活" }));
+    await runner.waitForCall(1);
+    runner.calls[0]?.onContextTokens?.(321_000);
+    await new Promise((r) => setTimeout(r, 1700));
+    const live = feishu.updates.at(-1) ?? feishu.cards.at(-1);
+    expect(live ? JSON.stringify(live.card) : "").toContain("ctx ≈321.0k");
+    runner.finish(0, [textEvent("答")]);
+    await mgr.whenIdle();
+    const last = feishu.updates.at(-1) ?? feishu.cards.at(-1);
+    expect(last ? JSON.stringify(last.card) : "").toContain("ctx ≈321.0k");
   });
 });
 

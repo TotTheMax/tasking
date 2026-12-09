@@ -268,6 +268,26 @@ describe("runTurn", () => {
     expect(contextTokens).toBe(100050);
   });
 
+  it("reports the newest measured context (opencode estimatePrompt semantics) so compaction can shrink it", () => {
+    const seen = new Map<string, string>();
+    const msgs = [
+      assistantMessage({
+        id: "msg_small",
+        content: [{ type: "text", text: "b" }],
+        tokens: { input: 2000, output: 50, reasoning: 0, cache: { read: 100000, write: 0 } },
+        time: { created: 3, completed: 4 },
+      }),
+      assistantMessage({
+        id: "msg_big",
+        content: [{ type: "text", text: "a" }],
+        tokens: { input: 2000, output: 50, reasoning: 0, cache: { read: 850000, write: 0 } },
+        time: { created: 1, completed: 2 },
+      }),
+    ] as unknown as SessionMessage[];
+    const { contextTokens } = diffMessagesToEvents(msgs, seen);
+    expect(contextTokens).toBe(102050);
+  });
+
   it("returns contextTokens on the turn result", async () => {
     const { exec } = scriptExec([
       { operation: "session.prompt", respond: '{"data":{"id":"msg_user_ctx"}}' },
@@ -292,6 +312,7 @@ describe("runTurn", () => {
         ]),
       },
     ]);
+    const live: number[] = [];
     const result = await runTurn({
       exec,
       base: { command: "opencode" },
@@ -303,9 +324,11 @@ describe("runTurn", () => {
       permissionTimeoutMs: 60000,
       turnTimeoutMs: 60000,
       sleep: idleSleep,
+      onContextTokens: (tokens) => live.push(tokens),
     });
     expect(result.status).toBe("succeeded");
     expect(result.contextTokens).toBe(123010);
+    expect(live).toEqual([123010]);
   });
 
   it("returns the resolved model observed during the turn", async () => {
