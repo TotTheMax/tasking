@@ -388,9 +388,9 @@ describe("buildTurnCard control row", () => {
     expect(typeof value?.seq).toBe("number");
   });
 
-  it("offers retry, full output and end on the latest completed turn", () => {
+  it("offers retry, export and end on the latest completed turn", () => {
     const card = asCard(buildTurnCard(state({ phase: "completed" })));
-    expect(buttonActions(card)).toEqual(["retry", "full", "perm", "done"]);
+    expect(buttonActions(card)).toEqual(["retry", "export", "perm", "done"]);
   });
 
   it("replaces the control row with a stats marker once sealed", () => {

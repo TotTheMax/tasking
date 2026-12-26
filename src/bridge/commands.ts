@@ -378,6 +378,10 @@ export const DIRECT_COMMAND_HELP_ENTRIES: DirectCommandHelpEntry[] = [
     lines: ["`/status` → 查看会话状态"],
   },
   {
+    names: ["result"],
+    lines: ["`/result` → 把最近一轮的结果导出为 `.md` 文件"],
+  },
+  {
     names: ["stop"],
     lines: ["`/stop` → 中断当前任务（含清空排队）"],
   },
@@ -397,6 +401,7 @@ export const DIRECT_RESERVED_COMMANDS = [
   "/cancel",
   "/name",
   "/status",
+  "/result",
   "/new",
   "/auto",
   "/agent",

@@ -215,6 +215,29 @@ describe2("FeishuEventListener", () => {
     listener.stop();
   });
 
+  it2("closes the websocket client on stop", async () => {
+    const closed = vi.fn();
+    let started = false;
+    const listener = new FeishuEventListener({
+      appId: "a",
+      appSecret: "s",
+      onMessage: () => {},
+      onConnected: () => {},
+      logger: silentLogger,
+      clientFactory: () => ({
+        start: () => {
+          started = true;
+          return Promise.resolve();
+        },
+        close: closed,
+      }),
+    });
+    listener.start();
+    await vi.waitFor(() => expect2(started).toBe(true));
+    listener.stop();
+    expect2(closed).toHaveBeenCalledTimes(1);
+  });
+
   it2("ignores un-normalizable card actions", () => {
     const received: FeishuCardAction[] = [];
     const listener = new FeishuEventListener({

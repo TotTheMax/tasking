@@ -166,6 +166,7 @@ export class FeishuEventListener {
   private running = false;
   private retryTimer: NodeJS.Timeout | null = null;
   private connectFailureWarned = false;
+  private client: WSClientLike | null = null;
 
   constructor(deps: FeishuEventListenerDeps) {
     this.deps = deps;
@@ -182,6 +183,13 @@ export class FeishuEventListener {
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
+    }
+    const client = this.client;
+    this.client = null;
+    try {
+      client?.close?.();
+    } catch {
+      // best-effort close
     }
   }
 
@@ -229,6 +237,7 @@ export class FeishuEventListener {
   private async connect(): Promise<void> {
     if (!this.running) return;
     const client = this.buildClient();
+    this.client = client;
     const dispatcher = new EventDispatcher({
       logger: makeSdkLogger(this.deps.logger),
       loggerLevel: 4,

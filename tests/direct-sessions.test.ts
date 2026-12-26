@@ -2760,7 +2760,7 @@ describe("DirectSessionManager turn cards (detailed)", () => {
     expect(card).toContain("huge");
   });
 
-  it("ignores stop/retry/full from an old segment card of the same turn", async () => {
+  it("ignores stop/retry/full/result/export from an old segment card of the same turn", async () => {
     const { feishu, runner, mgr } = setup();
     await mgr.handleIntakeMessage(msg({ message_id: "om_seg4", text: "/chat tasking 长任务" }));
     await runner.waitForCall(1);
@@ -2780,8 +2780,15 @@ describe("DirectSessionManager turn cards (detailed)", () => {
       operatorName: "张三",
       value: { action: "full", root_id: "om_seg4", turn: 1 },
     };
-    const reply = await mgr.handleCardAction(action);
-    expect(reply?.toast.content).toContain("该片段已结束");
+    for (const name of ["full", "result", "export"]) {
+      const reply = await mgr.handleCardAction({
+        ...action,
+        value: { action: name, root_id: "om_seg4", turn: 1 },
+      });
+      expect(reply?.toast.content).toContain("该片段已结束");
+      expect(feishu.fileMessages).toHaveLength(0);
+      expect(feishu.files).toHaveLength(0);
+    }
     const again = await mgr.handleCardAction(action);
     expect(again?.toast.content).toBe("该操作已处理");
     expect(feishu.fileMessages).toHaveLength(0);
@@ -3122,6 +3129,39 @@ describe("DirectSessionManager full output on demand", () => {
     };
   }
 
+  function resultClick(rootId: string, turn: number) {
+    return {
+      messageId: "om_card_1",
+      chatId: "oc_chat",
+      operatorOpenId: "ou_op",
+      operatorName: "张三",
+      value: { action: "result", root_id: rootId, turn },
+    };
+  }
+
+  function pickerValue(card: unknown, action: string): Record<string, unknown> {
+    const elements =
+      (card as { body?: { elements?: Array<Record<string, unknown>> } })?.body?.elements ?? [];
+    for (const element of elements) {
+      if (element.tag !== "button") continue;
+      const value = (
+        element.behaviors as Array<{ value?: Record<string, unknown> }> | undefined
+      )?.[0]?.value;
+      if (value?.action === action) return value;
+    }
+    return {};
+  }
+
+  function pickerClick(messageId: string, value: Record<string, unknown>) {
+    return {
+      messageId,
+      chatId: "oc_chat",
+      operatorOpenId: "ou_op",
+      operatorName: "张三",
+      value,
+    };
+  }
+
   const richTool: OpencodeEvent = {
     type: "tool_use",
     tool: "bash",
@@ -3176,6 +3216,273 @@ describe("DirectSessionManager full output on demand", () => {
     await mgr.whenIdle();
     expect(feishu.files).toHaveLength(0);
     expect(feishu.sent("om_fd3").some((t) => t.includes("TUI"))).toBe(true);
+  });
+
+  it("sends the latest turn's final answer as a result markdown file", async () => {
+    const { feishu, runner, mgr } = setup();
+    await mgr.handleIntakeMessage(msg({ message_id: "om_rf1", text: "/chat tasking 跑测试" }));
+    await runner.waitForCall(1);
+    runner.finish(0, [richTool, textEvent("全部通过，结论见报告")]);
+    await mgr.whenIdle();
+    const reply = await mgr.handleCardAction(resultClick("om_rf1", 1));
+    expect(reply?.toast.content).toContain("结果文件");
+    await mgr.whenIdle();
+    expect(feishu.files).toHaveLength(1);
+    expect(feishu.files[0]?.fileName).toBe("direct-result-1.md");
+    const content = Buffer.from(feishu.files[0]?.content ?? new Uint8Array()).toString("utf8");
+    expect(content).toContain("全部通过，结论见报告");
+    expect(content).toContain("directory:");
+    expect(content).toContain("⏱");
+    expect(feishu.fileMessages).toHaveLength(1);
+    expect(feishu.fileMessages[0]?.rootId).toBe("om_rf1");
+  });
+
+  it("explains when no result file is retained", async () => {
+    store.upsertDirectSession({
+      root_id: "om_rf2",
+      chat_id: "oc_chat",
+      project: "tasking",
+      name: "会话",
+      path: workdir,
+      session_id: null,
+      status: "idle",
+    });
+    store.updateDirectSession("om_rf2", { card_message_id: "om_card_rf2" });
+    const feishu = new FakeFeishu();
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => directConfig({ verbosity: "detailed" }),
+      logger: fakeLogger(),
+    });
+    const reply = await mgr.handleCardAction({
+      messageId: "om_card_rf2",
+      chatId: "oc_chat",
+      operatorOpenId: "ou_op",
+      value: { action: "result", root_id: "om_rf2" },
+    });
+    expect(reply?.toast.content).toContain("结果文件");
+    await mgr.whenIdle();
+    expect(feishu.sent("om_rf2").some((t) => t.includes("结果已不在内存中"))).toBe(true);
+  });
+
+  it("offers an export picker and combines result with tool detail", async () => {
+    const { feishu, runner, mgr } = setup();
+    await mgr.handleIntakeMessage(msg({ message_id: "om_ex1", text: "/chat tasking 跑测试" }));
+    await runner.waitForCall(1);
+    runner.finish(0, [richTool, textEvent("全部通过，结论见报告")]);
+    await mgr.whenIdle();
+    const base = { messageId: "om_card_1", chatId: "oc_chat", operatorOpenId: "ou_op" };
+    const opened = await mgr.handleCardAction({
+      ...base,
+      value: { action: "export", root_id: "om_ex1", turn: 1 },
+    });
+    expect(opened?.toast.content).toContain("请选择导出内容");
+    await mgr.whenIdle();
+    const picker = feishu.cards.at(-1);
+    expect(picker).toBeDefined();
+    const card = picker?.card as {
+      body?: { elements?: Array<Record<string, unknown>> };
+    };
+    const buttons = (card.body?.elements ?? [])
+      .filter((el) => el.tag === "button")
+      .map(
+        (el) =>
+          (el.behaviors as Array<{ value?: Record<string, unknown> }> | undefined)?.[0]?.value ??
+          {},
+      );
+    expect(buttons.map((b) => b.action)).toEqual([
+      "export_result",
+      "export_full",
+      "export_both",
+      "export_cancel",
+    ]);
+    const both = buttons.find((b) => b.action === "export_both") ?? {};
+    const sent = await mgr.handleCardAction({
+      ...base,
+      messageId: picker?.messageId ?? "om_picker",
+      value: both,
+    });
+    expect(sent?.toast.content).toContain("导出文件");
+    await mgr.whenIdle();
+    expect(feishu.files.map((f) => f.fileName)).toContain("direct-export-1.md");
+    const content = Buffer.from(feishu.files.at(-1)?.content ?? new Uint8Array()).toString("utf8");
+    expect(content).toContain("## 结果");
+    expect(content).toContain("全部通过，结论见报告");
+    expect(content).toContain("## 工具明细");
+    expect(content).toContain("npm test");
+    expect(feishu.updates.at(-1)?.messageId).toBe(picker?.messageId);
+    expect(JSON.stringify(feishu.updates.at(-1)?.card)).toContain("已发送结果与工具明细文件");
+  });
+
+  it("allows retry after a handler error instead of keeping the dedup claim", async () => {
+    const { feishu, runner, mgr } = setup();
+    await mgr.handleIntakeMessage(msg({ message_id: "om_ex10", text: "/chat tasking 跑测试" }));
+    await runner.waitForCall(1);
+    runner.finish(0, [richTool, textEvent("回答丁")]);
+    await mgr.whenIdle();
+    const click = {
+      messageId: "om_card_1",
+      chatId: "oc_chat",
+      operatorOpenId: "ou_op",
+      value: { action: "export_result", root_id: "om_ex10", turn: 1 },
+    };
+    const spy = vi.spyOn(store, "getDirectSession").mockImplementationOnce(() => {
+      throw new Error("db down");
+    });
+    await expect(mgr.handleCardAction(click)).rejects.toThrow("db down");
+    spy.mockRestore();
+    const retry = await mgr.handleCardAction(click);
+    expect(retry?.toast.content).not.toBe("该操作已处理");
+    expect(retry?.toast.content).toContain("导出文件");
+    await mgr.whenIdle();
+    expect(feishu.files.map((f) => f.fileName)).toContain("direct-result-1.md");
+  });
+
+  it("reopens the export picker on a second click instead of deduplicating", async () => {
+    const { feishu, runner, mgr } = setup();
+    await mgr.handleIntakeMessage(msg({ message_id: "om_ex9", text: "/chat tasking 跑测试" }));
+    await runner.waitForCall(1);
+    runner.finish(0, [richTool, textEvent("回答丙")]);
+    await mgr.whenIdle();
+    const click = {
+      messageId: "om_card_1",
+      chatId: "oc_chat",
+      operatorOpenId: "ou_op",
+      value: { action: "export", root_id: "om_ex9", turn: 1 },
+    };
+    const first = await mgr.handleCardAction(click);
+    expect(first?.toast.content).toContain("请选择导出内容");
+    await mgr.whenIdle();
+    const cardsAfterFirst = feishu.cards.length;
+    const second = await mgr.handleCardAction(click);
+    expect(second?.toast.content).toContain("请选择导出内容");
+    await mgr.whenIdle();
+    expect(feishu.cards).toHaveLength(cardsAfterFirst + 1);
+  });
+
+  it("exports only the result or only the tool detail through the picker", async () => {
+    for (const action of ["export_result", "export_full"] as const) {
+      const { feishu, runner, mgr } = setup();
+      const root = action === "export_result" ? "om_ex2" : "om_ex3";
+      await mgr.handleIntakeMessage(msg({ message_id: root, text: "/chat tasking 跑测试" }));
+      await runner.waitForCall(1);
+      runner.finish(0, [richTool, textEvent("回答甲")]);
+      await mgr.whenIdle();
+      await mgr.handleCardAction({
+        messageId: "om_card_1",
+        chatId: "oc_chat",
+        operatorOpenId: "ou_op",
+        value: { action: "export", root_id: root, turn: 1 },
+      });
+      await mgr.whenIdle();
+      const picker = feishu.cards.at(-1);
+      const value = pickerValue(picker?.card, action);
+      expect(value.root_id).toBe(root);
+      const sent = await mgr.handleCardAction(pickerClick(picker?.messageId ?? "om_picker", value));
+      expect(sent?.toast.content).toContain("导出文件");
+      await mgr.whenIdle();
+      expect(feishu.files.map((f) => f.fileName)).toContain(
+        action === "export_result" ? "direct-result-1.md" : "direct-turn-1.md",
+      );
+    }
+  });
+
+  it("cancelling the export picker leaves no file and stamps the picker", async () => {
+    const { feishu, runner, mgr } = setup();
+    await mgr.handleIntakeMessage(msg({ message_id: "om_ex4", text: "/chat tasking 跑测试" }));
+    await runner.waitForCall(1);
+    runner.finish(0, [richTool, textEvent("回答乙")]);
+    await mgr.whenIdle();
+    await mgr.handleCardAction({
+      messageId: "om_card_1",
+      chatId: "oc_chat",
+      operatorOpenId: "ou_op",
+      value: { action: "export", root_id: "om_ex4", turn: 1 },
+    });
+    await mgr.whenIdle();
+    const picker = feishu.cards.at(-1);
+    const cancelled = await mgr.handleCardAction(
+      pickerClick(picker?.messageId ?? "om_picker", pickerValue(picker?.card, "export_cancel")),
+    );
+    expect(cancelled?.toast.content).toContain("已取消");
+    await mgr.whenIdle();
+    expect(feishu.files).toHaveLength(0);
+    expect(JSON.stringify(feishu.updates.at(-1)?.card)).toContain("已取消导出");
+  });
+
+  it("directly exports the result when the turn produced no tool detail", async () => {
+    const { feishu, runner, mgr } = setup();
+    await mgr.handleIntakeMessage(msg({ message_id: "om_ex5", text: "/chat tasking 跑测试" }));
+    await runner.waitForCall(1);
+    runner.finish(0, [textEvent("只有回答")]);
+    await mgr.whenIdle();
+    const cardsBefore = feishu.cards.length;
+    const sent = await mgr.handleCardAction({
+      messageId: "om_card_1",
+      chatId: "oc_chat",
+      operatorOpenId: "ou_op",
+      value: { action: "export", root_id: "om_ex5", turn: 1 },
+    });
+    expect(sent?.toast.content).toContain("结果文件");
+    await mgr.whenIdle();
+    expect(feishu.cards).toHaveLength(cardsBefore);
+    expect(feishu.files.map((f) => f.fileName)).toContain("direct-result-1.md");
+  });
+
+  it("directly exports the tool detail when a failed turn has no result", async () => {
+    const { feishu, runner, mgr } = setup();
+    await mgr.handleIntakeMessage(msg({ message_id: "om_ex6", text: "/chat tasking 跑测试" }));
+    await runner.waitForCall(1);
+    runner.finish(0, [richTool], 1);
+    await mgr.whenIdle();
+    const cardsBefore = feishu.cards.length;
+    const sent = await mgr.handleCardAction({
+      messageId: "om_card_1",
+      chatId: "oc_chat",
+      operatorOpenId: "ou_op",
+      value: { action: "export", root_id: "om_ex6", turn: 1 },
+    });
+    expect(sent?.toast.content).toContain("完整输出");
+    await mgr.whenIdle();
+    expect(feishu.cards).toHaveLength(cardsBefore);
+    expect(feishu.files.map((f) => f.fileName)).toContain("direct-turn-1.md");
+  });
+
+  it("reports nothing to export when a failed turn has neither result nor detail", async () => {
+    const { feishu, runner, mgr } = setup();
+    await mgr.handleIntakeMessage(msg({ message_id: "om_ex7", text: "/chat tasking 跑测试" }));
+    await runner.waitForCall(1);
+    runner.finish(0, [textEvent("失败且无工具")], 1);
+    await mgr.whenIdle();
+    const sent = await mgr.handleCardAction({
+      messageId: "om_card_1",
+      chatId: "oc_chat",
+      operatorOpenId: "ou_op",
+      value: { action: "export", root_id: "om_ex7", turn: 1 },
+    });
+    expect(sent?.toast.content).toContain("没有可导出的内容");
+    await mgr.whenIdle();
+    expect(feishu.files).toHaveLength(0);
+  });
+
+  it("exports the result through the /result command", async () => {
+    const { feishu, runner, mgr } = setup();
+    await mgr.handleIntakeMessage(msg({ message_id: "om_ex8", text: "/chat tasking 跑测试" }));
+    await runner.waitForCall(1);
+    runner.finish(0, [richTool, textEvent("命令导出")]);
+    await mgr.whenIdle();
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_ex8b",
+        root_id: "om_ex8",
+        text: "/result",
+        create_time: "1700000100",
+      }),
+    );
+    expect(feishu.files.map((f) => f.fileName)).toContain("direct-result-1.md");
+    const content = Buffer.from(feishu.files.at(-1)?.content ?? new Uint8Array()).toString("utf8");
+    expect(content).toContain("命令导出");
   });
 });
 

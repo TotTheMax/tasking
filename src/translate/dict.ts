@@ -136,6 +136,8 @@ export const EXACT: Record<string, string> = {
   "/state 是话题命令，请在 issue 话题内发哦～":
     "/state is a thread command — please send it inside an issue thread",
   "/status → 查看会话状态": "/status → show session status",
+  "/result → 把最近一轮的结果导出为 .md 文件":
+    "/result → export the latest turn's result as a .md file",
   "/stop → 中断当前任务（含清空排队消息）":
     "/stop → interrupt the current task (and clear queued messages)",
   "# —— 可选：以下为默认值，改动才解注释 ——":
@@ -152,6 +154,8 @@ export const EXACT: Record<string, string> = {
     "`/name <text>` → rename the session (card header and TUI)",
   "`/new` → 清空上下文开启新会话": "`/new` → clear context and start a new session",
   "`/status` → 查看会话状态": "`/status` → show session status",
+  "`/result` → 把最近一轮的结果导出为 `.md` 文件":
+    "`/result` → export the latest turn's result as a `.md` file",
   "`/stop` → 中断当前任务（含清空排队）":
     "`/stop` → interrupt the current task (and clear the queue)",
   "↩️ 默认": "↩️ Default",
@@ -195,7 +199,13 @@ export const EXACT: Record<string, string> = {
   "  列群失败：可直接手动输入群 ID，或修复权限后刷新列表。":
     "  Chat listing failed: enter a chat ID manually, or fix the scope and refresh the list.",
   "💬 可在此话题回复": "💬 Reply in this thread",
+  "## 结果": "## Result",
+  "## 工具明细": "## Tool detail",
   "📄 完整输出": "📄 Full output",
+  "📄 导出": "📄 Export",
+  "📄 结果": "📄 Result",
+  "🔧 工具明细": "🔧 Tool detail",
+  "📦 两者合并": "📦 Combined",
   "📋 状态": "📋 State",
   "📖 直连会话帮助": "📖 Direct session help",
   "📖 tasking 命令": "📖 tasking commands",
@@ -246,8 +256,21 @@ export const EXACT: Record<string, string> = {
   "— 本段结束，续见下一条卡片 —": "— Segment ended; continues in the next card —",
   "该操作需要 Jira 任务源": "This action requires a Jira task source",
   该操作已处理: "This action was already processed",
+  "操作失败，请稍后重试": "Operation failed; please try again later",
   "该轮没有可导出的完整明细（可能因 daemon 重启，明细已不在内存中）。":
     "This turn has no exportable full detail (a daemon restart may have cleared it from memory).",
+  "该轮没有可导出的结果文件（可能因 daemon 重启，结果已不在内存中）。":
+    "This turn has no exportable result file (a daemon restart may have cleared it from memory).",
+  该轮没有可导出的内容: "This turn has nothing to export",
+  "该轮没有可导出的内容（可能因 daemon 重启，明细已不在内存中）。":
+    "This turn has nothing to export (a daemon restart may have cleared it from memory).",
+  请选择导出内容: "Choose what to export",
+  "请选择要导出的内容。": "Choose what to export.",
+  "选择要导出的内容。": "Choose what to export.",
+  已取消导出: "Export cancelled",
+  已发送结果文件: "Result file sent",
+  已发送工具明细文件: "Tool-detail file sent",
+  已发送结果与工具明细文件: "Combined result and tool-detail file sent",
   该轮已结束: "This turn already ended",
   该片段已结束: "This segment already ended",
   关闭: "Closed",
@@ -303,6 +326,14 @@ export const EXACT: Record<string, string> = {
   完成: "Done",
   "完整输出过大，无法作为消息发送；请在 TUI 活动视图查看该会话的完整明细。":
     "The full output is too large to send as a message; see the session's full detail in the TUI activity view.",
+  "结果文件过大，无法作为消息发送；请在 TUI 活动视图查看该会话的完整回答。":
+    "The result file is too large to send as a message; see the session's full answer in the TUI activity view.",
+  "导出文件过大，无法作为消息发送；请在 TUI 活动视图查看该会话的完整内容。":
+    "The export file is too large to send as a message; see the session's full content in the TUI activity view.",
+  "（文件上传不可用，已改为文本投递；完整回答亦可在 TUI 活动视图查看）":
+    "(file upload unavailable; delivered as text; the full answer is also in the TUI activity view)",
+  "（文件上传不可用，已改为文本投递；完整内容亦可在 TUI 活动视图查看）":
+    "(file upload unavailable; delivered as text; the full content is also in the TUI activity view)",
   "网络不可达，无法检测": "network unreachable, cannot probe",
   未采用: "Unmatched",
   未配置: "not set",
@@ -368,6 +399,8 @@ export const EXACT: Record<string, string> = {
   "正在恢复默认 agent…": "Restoring the default agent…",
   "正在整理完整内容…": "Preparing full content…",
   "正在整理完整输出…": "Preparing full output…",
+  "正在整理结果文件…": "Preparing result file…",
+  "正在整理导出文件…": "Preparing export file…",
   "正在转换…": "Transitioning…",
   "直接发图片/文件 → 下载到工作区并把路径交给 agent":
     "Send images/files → downloaded into the workspace and the paths handed to the agent",
@@ -471,8 +504,8 @@ export const EXACT: Record<string, string> = {
     "`/loop on [N]` → arm auto-continue for the next task; `/loop start` continues now; `/loop off` disables",
   "`/loop prompt <文本>` → 设置续跑提示词（`reset` 恢复默认）":
     "`/loop prompt <text>` → set the continuation prompt (`reset` restores the default)",
-  "未知命令。直连会话支持：直接回复续聊、/collect、/send、/cancel、/auto、/agent、/model、/loop、/new、/name、/status、/stop、/done、/help":
-    "Unknown command. Direct sessions support: reply to continue, /collect, /send, /cancel, /auto, /agent, /model, /loop, /new, /name, /status, /stop, /done, /help",
+  "未知命令。直连会话支持：直接回复续聊、/collect、/send、/cancel、/auto、/agent、/model、/loop、/new、/name、/status、/result、/stop、/done、/help":
+    "Unknown command. Direct sessions support: reply to continue, /collect, /send, /cancel, /auto, /agent, /model, /loop, /new, /name, /status, /result, /stop, /done, /help",
   "🔄 自动续跑已暂停：模型在提问": "🔄 Auto-continue paused: the model is asking a question",
   "🔄 自动续跑已暂停：连续 2 轮回复重复且没有文件改动":
     "🔄 Auto-continue paused: the last two replies repeated with no file changes",

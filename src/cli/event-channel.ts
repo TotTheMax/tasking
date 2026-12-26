@@ -35,6 +35,22 @@ function translateToast(toast: NonNullable<CardActionReply["toast"]>): CardActio
   return { ...toast, content: translate(toast.content) };
 }
 
+export function safeCardReply(
+  replyPromise: Promise<CardActionReply | undefined>,
+  logger: Logger,
+): Promise<unknown> {
+  return wrapCardReply(
+    replyPromise.catch((e) => {
+      logger.error("card action failed", {
+        error: e instanceof Error ? e.message : String(e),
+      });
+      return {
+        toast: { type: "error" as const, content: "操作失败，请稍后重试" },
+      };
+    }),
+  );
+}
+
 export function startEventChannel(wiring: EventChannelWiring): FeishuEventListener | null {
   const { config, bridge, direct, logger, clientFactory } = wiring;
   if (!config.feishu.enabled) return null;
@@ -52,13 +68,13 @@ export function startEventChannel(wiring: EventChannelWiring): FeishuEventListen
     onCardAction: (action) => {
       const kind = (action.value as { kind?: unknown } | null | undefined)?.kind;
       if (kind === "bridge") {
-        return wrapCardReply(bridge.handleCardAction(action));
+        return safeCardReply(bridge.handleCardAction(action), logger);
       }
       if (!direct)
         return {
           toast: translateToast({ type: "warning", content: "直连功能未启用" }),
         };
-      return wrapCardReply(direct.handleCardAction(action));
+      return safeCardReply(direct.handleCardAction(action), logger);
     },
     onConnected: () => {
       void bridge.sweepNow();

@@ -322,7 +322,9 @@ function renderFooter(state: TurnCardState): Array<Record<string, unknown>> {
   }
   return [
     renderButton("🔁 重试", "retry", state),
-    ...(state.hideFullDetail ? [] : [renderButton("📄 完整输出", "full", state)]),
+    ...(state.phase === "completed" || !state.hideFullDetail
+      ? [renderButton("📄 导出", "export", state)]
+      : []),
     permission,
     renderButton("🛑 结束", "done", state, "danger"),
   ];

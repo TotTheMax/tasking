@@ -145,7 +145,7 @@ export interface DirectCardActionValue {
   request_id?: unknown;
 }
 
-import type { CardActionReply } from "../shared/info-card.js";
+import type { CardActionReply, InfoCardButton } from "../shared/info-card.js";
 import { translate } from "../translate/locale.js";
 
 export type { CardActionReply };
@@ -190,6 +190,7 @@ interface SessionRuntime {
   fullDetail: TurnCardToolEvent[];
   fullDetailBytes: number;
   fullDetailDropped: number;
+  lastResult: TurnResult | null;
   flushTimer: NodeJS.Timeout | null;
   flushInFlight: boolean;
   flushQueued: boolean;
@@ -210,6 +211,16 @@ interface TurnStats {
   textChars: number;
   lastText: string;
 }
+
+interface TurnResult {
+  turn: number;
+  answer: string;
+  statsLine: string;
+  note: string;
+  durationSec: number;
+}
+
+type ExportKind = "result" | "full" | "both";
 
 export function isDirectEnabled(config: EffectiveConfig): boolean {
   return config.feishu.enabled && config.feishu.direct.enabled;
@@ -297,6 +308,7 @@ export class DirectSessionManager {
     "/cancel": (session) => this.executeCancel(session),
     "/name": (session, trimmed) => this.executeName(session, trimmed),
     "/status": (session) => this.replyStatus(session),
+    "/result": (session) => this.executeResult(session),
     "/new": (session) => this.executeNew(session),
     "/auto": (session, trimmed) => this.executeAuto(session, trimmed),
     "/agent": (session, trimmed) => this.executeAgent(session, trimmed),
@@ -435,12 +447,32 @@ export class DirectSessionManager {
   }
 
   async handleCardAction(action: FeishuCardAction): Promise<CardActionReply | undefined> {
+    try {
+      return await this.handleCardActionClaimed(action);
+    } catch (e) {
+      this.releaseCardAction(action);
+      throw e;
+    }
+  }
+
+  private releaseCardAction(action: FeishuCardAction): void {
+    const key = `${action.messageId}:${action.operatorOpenId ?? ""}:${JSON.stringify(action.value ?? null)}`;
+    this.cardActionSeen.delete(key);
+  }
+
+  private async handleCardActionClaimed(
+    action: FeishuCardAction,
+  ): Promise<CardActionReply | undefined> {
     const value = (action.value ?? {}) as DirectCardActionValue;
     const rootId = typeof value.root_id === "string" ? value.root_id : "";
     const name = typeof value.action === "string" ? value.action : "";
     const turn = typeof value.turn === "number" ? value.turn : null;
     if (rootId === "" || name === "") return undefined;
-    const idempotent = name.startsWith("auto_") || name.startsWith("collect_");
+    const idempotent =
+      name.startsWith("auto_") ||
+      name.startsWith("collect_") ||
+      name === "export" ||
+      name === "export_cancel";
     if (!idempotent && !this.claimCardAction(action)) {
       this.deps.logger.debug("direct card action deduplicated", {
         root_id: rootId,
@@ -478,7 +510,11 @@ export class DirectSessionManager {
     }
     const activeCardId = rt.cardId ?? session.card_message_id;
     if (
-      (name === "stop" || name === "retry" || name === "full") &&
+      (name === "stop" ||
+        name === "retry" ||
+        name === "full" ||
+        name === "result" ||
+        name === "export") &&
       activeCardId !== null &&
       action.messageId !== activeCardId
     ) {
@@ -511,9 +547,50 @@ export class DirectSessionManager {
     if (session.status === "done" || session.status === "expired") {
       return { toast: { type: "info", content: "会话已结束" } };
     }
+    if (name === "export") {
+      const hasResult = rt.lastResult !== null && rt.lastResult.answer.trim() !== "";
+      const hasFull = rt.fullDetail.length > 0;
+      if (hasResult && hasFull) {
+        this.deferAction(async () => {
+          await this.replyInfoCard(
+            session,
+            this.exportCard(session.root_id, rt),
+            "请选择要导出的内容。",
+          );
+        });
+        return { toast: { type: "info", content: "请选择导出内容" } };
+      }
+      if (hasResult) {
+        this.deferAction(() => this.sendResultFile(session, rt));
+        return { toast: { type: "info", content: "正在整理结果文件…" } };
+      }
+      if (hasFull) {
+        this.deferAction(() => this.sendFullDetail(session, rt));
+        return { toast: { type: "info", content: "正在整理完整输出…" } };
+      }
+      return { toast: { type: "info", content: "该轮没有可导出的内容" } };
+    }
+    if (name === "export_result" || name === "export_full" || name === "export_both") {
+      const kind = name.slice("export_".length) as ExportKind;
+      this.deferAction(async () => {
+        await this.sendExport(session, rt, kind);
+        await this.stampExportCard(action.messageId, kind);
+      });
+      return { toast: { type: "info", content: "正在整理导出文件…" } };
+    }
+    if (name === "export_cancel") {
+      this.refreshInfoCard(action.messageId, () =>
+        this.exportDoneCard(session.root_id, "已取消导出"),
+      );
+      return { toast: { type: "info", content: "已取消" } };
+    }
     if (name === "full") {
       this.deferAction(() => this.sendFullDetail(session, rt));
       return { toast: { type: "info", content: "正在整理完整输出…" } };
+    }
+    if (name === "result") {
+      this.deferAction(() => this.sendResultFile(session, rt));
+      return { toast: { type: "info", content: "正在整理结果文件…" } };
     }
     return { toast: { type: "warning", content: "未知操作" } };
   }
@@ -1502,6 +1579,7 @@ export class DirectSessionManager {
         fullDetail: [],
         fullDetailBytes: 0,
         fullDetailDropped: 0,
+        lastResult: null,
         flushTimer: null,
         flushInFlight: false,
         flushQueued: false,
@@ -1852,6 +1930,7 @@ export class DirectSessionManager {
     rt.fullDetail = [];
     rt.fullDetailBytes = 0;
     rt.fullDetailDropped = 0;
+    rt.lastResult = null;
   }
 
   private async postTurnCard(session: DirectSession, rt: SessionRuntime): Promise<void> {
@@ -2308,6 +2387,108 @@ export class DirectSessionManager {
     );
   }
 
+  private async sendResultFile(session: DirectSession, rt: SessionRuntime): Promise<void> {
+    const result = rt.lastResult;
+    if (result === null || result.answer.trim() === "") {
+      await this.replySafe(
+        session.root_id,
+        "该轮没有可导出的结果文件（可能因 daemon 重启，结果已不在内存中）。",
+      );
+      return;
+    }
+    const markdown = renderResultFile(session, result);
+    await this.deliverLongContent(
+      session.root_id,
+      markdown,
+      resultFileName(result.turn),
+      "结果文件过大，无法作为消息发送；请在 TUI 活动视图查看该会话的完整回答。",
+      "（文件上传不可用，已改为文本投递；完整回答亦可在 TUI 活动视图查看）",
+    );
+  }
+
+  private async sendExport(
+    session: DirectSession,
+    rt: SessionRuntime,
+    kind: ExportKind,
+  ): Promise<void> {
+    if (kind === "result") {
+      await this.sendResultFile(session, rt);
+      return;
+    }
+    if (kind === "full") {
+      await this.sendFullDetail(session, rt);
+      return;
+    }
+    const result = rt.lastResult;
+    const hasFull = rt.fullDetail.length > 0;
+    if (result === null && !hasFull) {
+      await this.replySafe(
+        session.root_id,
+        "该轮没有可导出的内容（可能因 daemon 重启，明细已不在内存中）。",
+      );
+      return;
+    }
+    const markdown = renderCombinedExport(
+      session,
+      result,
+      rt.turn,
+      rt.fullDetail,
+      rt.fullDetailDropped,
+    );
+    await this.deliverLongContent(
+      session.root_id,
+      markdown,
+      exportFileName(rt.turn?.turn ?? result?.turn ?? 0),
+      "导出文件过大，无法作为消息发送；请在 TUI 活动视图查看该会话的完整内容。",
+      "（文件上传不可用，已改为文本投递；完整内容亦可在 TUI 活动视图查看）",
+    );
+  }
+
+  private exportCard(rootId: string, rt: SessionRuntime): unknown {
+    const turn = rt.turn?.turn ?? rt.lastResult?.turn ?? 0;
+    const hasResult = rt.lastResult !== null && rt.lastResult.answer.trim() !== "";
+    const hasFull = rt.fullDetail.length > 0;
+    const buttons: InfoCardButton[] = [];
+    if (hasResult) {
+      buttons.push({ label: "📄 结果", action: "export_result", value: { turn }, type: "primary" });
+    }
+    if (hasFull) {
+      buttons.push({ label: "🔧 工具明细", action: "export_full", value: { turn } });
+    }
+    if (hasResult && hasFull) {
+      buttons.push({ label: "📦 两者合并", action: "export_both", value: { turn } });
+    }
+    buttons.push({ label: "✖ 取消", action: "export_cancel", value: { turn } });
+    return buildInfoCard({
+      title: "📄 导出",
+      rootId,
+      lines: ["选择要导出的内容。"],
+      buttons,
+    });
+  }
+
+  private exportDoneCard(rootId: string, text: string): unknown {
+    return buildInfoCard({ title: "📄 导出", rootId, lines: [text] });
+  }
+
+  private async stampExportCard(messageId: string, kind: ExportKind): Promise<void> {
+    const updateCard = this.deps.feishu.updateCard;
+    if (!updateCard || messageId === "") return;
+    const text =
+      kind === "result"
+        ? "已发送结果文件"
+        : kind === "full"
+          ? "已发送工具明细文件"
+          : "已发送结果与工具明细文件";
+    try {
+      await updateCard.call(this.deps.feishu, messageId, this.exportDoneCard("", text));
+    } catch (e) {
+      this.deps.logger.debug("direct export card stamp failed", {
+        error: toTaskingError(e).message,
+      });
+    }
+  }
+
   private async finalizeTurnCard(
     rootId: string,
     phase: TurnCardPhase,
@@ -2723,7 +2904,6 @@ export class DirectSessionManager {
     }
 
     this.deps.store.markDirectSessionStatus(session.root_id, "idle");
-    await this.finalizeTurnCard(session.root_id, "completed", stats, durationSec, true);
     const verbosity = config.feishu.direct.verbosity;
     const statsLine =
       verbosity === "quiet"
@@ -2739,6 +2919,14 @@ export class DirectSessionManager {
     const body = stats.lastText
       ? `${truncate(stats.lastText)}${statsLine}${rejectionNote}`
       : `（本轮无文本回复）${statsLine}${rejectionNote}`;
+    rt.lastResult = {
+      turn: rt.turn?.turn ?? session.turns,
+      answer,
+      statsLine: statsLine.trim(),
+      note: rejectionNote.trim(),
+      durationSec,
+    };
+    await this.finalizeTurnCard(session.root_id, "completed", stats, durationSec, true);
     await this.sendCompletion(session, {
       answer,
       body,
@@ -3215,9 +3403,14 @@ export class DirectSessionManager {
     this.scheduleCompactionPoll(rootId, watch);
   }
 
+  private async executeResult(session: DirectSession): Promise<void> {
+    await this.sendResultFile(session, this.runtimeFor(session.root_id));
+  }
+
   private async executeNew(session: DirectSession): Promise<void> {
     const rt = this.runtimeFor(session.root_id);
     rt.autoContinue = null;
+    rt.lastResult = null;
     this.deps.store.updateDirectSession(session.root_id, {
       session_id: null,
       last_prompt: null,
@@ -3749,19 +3942,55 @@ function fullDetailFileName(turn: number): string {
   return `direct-turn-${turn}.md`;
 }
 
-function renderFullDetail(
+function resultFileName(turn: number): string {
+  return `direct-result-${turn}.md`;
+}
+
+function exportFileName(turn: number): string {
+  return `direct-export-${turn}.md`;
+}
+
+function renderResultFile(session: DirectSession, result: TurnResult): string {
+  const footer = [result.statsLine, result.note].filter((part) => part.trim() !== "").join("\n");
+  const lines = [
+    `# ${session.name ?? session.path} · Turn ${result.turn}`,
+    "",
+    `- directory: \`${session.path}\``,
+    `- duration: ${result.durationSec}s`,
+    "",
+    footer === "" ? result.answer : `${result.answer}\n\n${footer}`,
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+function renderCombinedExport(
   session: DirectSession,
+  result: TurnResult | null,
   turn: TurnCardState | null,
   details: TurnCardToolEvent[],
   dropped: number,
 ): string {
+  const turnNumber = turn?.turn ?? result?.turn ?? "?";
   const lines: string[] = [
-    `# ${session.name ?? session.path} · Turn ${turn?.turn ?? "?"}`,
+    `# ${session.name ?? session.path} · Turn ${turnNumber}`,
     "",
     `- directory: \`${session.path}\``,
-    `- tools: ${turn?.toolCalls ?? details.length}`,
   ];
-  if (dropped > 0) lines.push(`- ${dropped} 个更早的工具调用明细因体积过大未包含`);
+  if (result !== null) {
+    lines.push("", "## 结果", "", result.answer);
+    const footer = [result.statsLine, result.note].filter((part) => part.trim() !== "").join("\n");
+    if (footer !== "") lines.push("", footer);
+  }
+  if (details.length > 0) {
+    lines.push("", "## 工具明细");
+    if (dropped > 0) lines.push("", `- ${dropped} 个更早的工具调用明细因体积过大未包含`);
+    lines.push(...renderToolSections(details));
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function renderToolSections(details: TurnCardToolEvent[]): string[] {
+  const lines: string[] = [];
   for (const [index, detail] of details.entries()) {
     const failed = detail.exit !== undefined && detail.exit !== 0;
     const heading = `## ${index + 1}. ${failed ? "✗" : "🔧"} ${detail.tool}${
@@ -3781,6 +4010,23 @@ function renderFullDetail(
       lines.push("", "```", detail.output.trim() === "" ? "(no output)" : detail.output, "```");
     }
   }
+  return lines;
+}
+
+function renderFullDetail(
+  session: DirectSession,
+  turn: TurnCardState | null,
+  details: TurnCardToolEvent[],
+  dropped: number,
+): string {
+  const lines: string[] = [
+    `# ${session.name ?? session.path} · Turn ${turn?.turn ?? "?"}`,
+    "",
+    `- directory: \`${session.path}\``,
+    `- tools: ${turn?.toolCalls ?? details.length}`,
+  ];
+  if (dropped > 0) lines.push(`- ${dropped} 个更早的工具调用明细因体积过大未包含`);
+  lines.push(...renderToolSections(details));
   return lines.join("\n");
 }
 

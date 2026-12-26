@@ -545,6 +545,64 @@ describe("direct round-trip guard", () => {
     expect(stopped.toast.content).toBe("该轮已结束");
   });
 
+  it("exports result and tool detail through the real event channel", async () => {
+    turnDriver = (request) =>
+      new Promise<DirectTurnOutcome>((resolve) => {
+        request.onEvent?.({
+          type: "tool_use",
+          tool: "bash",
+          title: "npm test",
+          status: "completed",
+          exit: 0,
+          input: { command: "npm test" },
+          output: "PASS",
+        });
+        request.onEvent?.({ type: "text", text: "最终答案：全部通过", sessionId: "ses_rt" });
+        resolve({
+          status: "succeeded",
+          sessionId: "ses_rt",
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+          error: null,
+          postureOpened: false,
+        });
+      });
+    await manager.handleThreadMessage(threadMsg("干活", 2) as never);
+    await manager.whenIdle();
+    const completed = rec.updates
+      .map((u) => u.card)
+      .reverse()
+      .find((card) => extractButtons(card).some((b) => b.action === "export"));
+    expect(completed).toBeDefined();
+    const exportBtn = extractButtons(completed).find((b) => b.action === "export");
+    expect(exportBtn).toBeDefined();
+    expect(extractButtons(completed).some((b) => b.action === "full")).toBe(false);
+    expect(extractButtons(completed).some((b) => b.action === "result")).toBe(false);
+
+    const opened = await dispatch("om_r0", exportBtn?.value ?? {});
+    expect(opened.toast.content).toContain("请选择导出内容");
+    await manager.whenIdle();
+    const picker = extractButtons(rec.cards.at(-1)?.card);
+    expect(picker.map((b) => b.action)).toEqual([
+      "export_result",
+      "export_full",
+      "export_both",
+      "export_cancel",
+    ]);
+    const both = picker.find((b) => b.action === "export_both");
+    expect(both).toBeDefined();
+
+    const sent = await dispatch("om_picker", both?.value ?? {});
+    expect(sent.toast.content).toContain("正在整理导出文件");
+    await manager.whenIdle();
+    expect(rec.files.map((f) => f.fileName)).toContain("direct-export-1.md");
+    expect(rec.fileMessages).toHaveLength(1);
+    expect(rec.fileMessages[0]?.rootId).toBe("om_d1");
+
+    const again = await dispatch("om_picker", both?.value ?? {});
+    expect(again.toast.content).toBe("该操作已处理");
+    expect(rec.fileMessages).toHaveLength(1);
+  });
+
   it("rejects a stop from an older segment card through the real event channel", async () => {
     let emit: ((evt: TurnDriverEvent) => void) | null = null;
     let resolveTurn: ((outcome: DirectTurnOutcome) => void) | null = null;

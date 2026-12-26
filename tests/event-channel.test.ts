@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FeishuPolledMessage } from "../src/adapters/feishu/source.js";
 import { BindingStore } from "../src/bridge/binding-store.js";
 import { CommentBridge } from "../src/bridge/comment-bridge.js";
-import { startEventChannel } from "../src/cli/event-channel.js";
+import { safeCardReply, startEventChannel } from "../src/cli/event-channel.js";
 import { resolveConfig } from "../src/config/resolver.js";
 import { ConsoleLogger } from "../src/observability/logger.js";
 import { setLocale } from "../src/translate/locale.js";
@@ -239,5 +239,16 @@ describe("startEventChannel wiring", () => {
     } finally {
       setLocale("zh");
     }
+  });
+});
+
+describe("safeCardReply", () => {
+  it("turns a rejected handler into an error toast instead of 200671", async () => {
+    setLocale("zh");
+    const reply = (await safeCardReply(Promise.reject(new Error("db down")), logger)) as {
+      toast: { type: string; content: string };
+    };
+    expect(reply.toast.type).toBe("error");
+    expect(reply.toast.content).toBe("操作失败，请稍后重试");
   });
 });
