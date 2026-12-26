@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.8.5
+
+### Added
+
+- **OpenCode commands in direct sessions**: any `/<name> [args]` that is not
+  a tasking command is forwarded to opencode's command registry
+  (`session.command`) — built-ins such as `/review`, `/init` and `/goal`,
+  repo `.opencode/commands/*.md` and plugin commands alike. tasking's own
+  commands always take precedence. `/cmd` lists the commands available in
+  the session's directory (`command.list` entries as-is, plus `compact`)
+  and `/cmd <name> [args]` explicitly bypasses a name clash with a tasking
+  command. Command turns reuse the turn queue, turn card, settlement,
+  usage and interrupt: they queue behind a running turn (never injected),
+  open a card only once submission succeeds (a 404/500/unreachable
+  submission replies as text and opens no card), the retry button replays
+  the last submission (prompt or command), and the session's agent/model
+  are re-synced afterwards. Commands need an existing opencode session
+  (send a message first — no auto-create), with the same trust boundary as
+  opening the opencode TUI in that directory (no allowlist). See ADR 0045.
+- **`/compact [steer|queue]`** (also `/cmd compact`) manually compacts the
+  session context via `session.compact`: `steer` when idle, `queue` while a
+  turn is running, overridable. It acks immediately with the current context
+  size, then a watcher posts a "compaction complete" card with the summary
+  in a collapsed panel, or the failure reason. Duplicate requests are
+  blocked (the request id derives from the message id; a 409 counts as
+  already requested), it times out after `opencode.turn_timeout_ms`, and it
+  stops silently on `/new`, `/done` or expiry.
+- **Export picker**: the turn card's `📄 Full output` button becomes
+  `📄 Export`, offered whenever the latest turn has a result or tool detail
+  to export. With both it opens a picker (`Result` / `Tool detail` /
+  `Combined` / `Cancel`); with only one it exports directly; with neither it
+  just toasts. `/result` sends the latest turn's answer as a `.md` file.
+  The picker card is stamped ("sent…" / "cancelled") after a choice so it
+  leaves no repeatable buttons, and clicking the turn card again reopens it.
+
+### Fixed
+
+- The turn-card `ctx` marker no longer freezes at its pre-compaction peak:
+  it reports the newest settled assistant message's tokens (matching
+  opencode's own estimate, so a compaction lowers it) and refreshes while a
+  long or segmented turn is still running.
+- Compaction messages' tokens and cost now count toward session usage
+  (deduplicated by message id, for both automatic and manual compaction).
+- A card-action handler that throws no longer fails the callback with
+  `200671`: the event channel answers with an error toast and the action's
+  dedup record is released, so an immediate retry works. The Feishu listener
+  now also closes its WebSocket on stop.
+
 ## 0.8.2
 
 ### Fixed
