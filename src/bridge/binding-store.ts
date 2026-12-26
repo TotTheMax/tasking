@@ -18,6 +18,11 @@ export interface Binding {
 
 export type DirectSessionStatus = "running" | "idle" | "done" | "expired";
 
+export interface DirectLastCommand {
+  name: string;
+  text: string;
+}
+
 export interface DirectSession {
   root_id: string;
   chat_id: string;
@@ -31,6 +36,7 @@ export interface DirectSession {
   seen_ids: string[];
   card_message_id: string | null;
   last_prompt: string | null;
+  last_command: DirectLastCommand | null;
   loop_prompt: string | null;
   agent_override: string | null;
   model_override: string | null;
@@ -67,6 +73,7 @@ CREATE TABLE IF NOT EXISTS direct_sessions (
   last_msg_id TEXT,
   card_message_id TEXT,
   last_prompt TEXT,
+  last_command TEXT,
   loop_prompt TEXT,
   agent_override TEXT,
   model_override TEXT,
@@ -116,6 +123,7 @@ export class BindingStore {
       for (const col of [
         "card_message_id TEXT",
         "last_prompt TEXT",
+        "last_command TEXT",
         "loop_prompt TEXT",
         "agent_override TEXT",
         "model_override TEXT",
@@ -305,6 +313,7 @@ export class BindingStore {
       thread_id?: string | null;
       card_message_id?: string | null;
       last_prompt?: string | null;
+      last_command?: DirectLastCommand | null;
       loop_prompt?: string | null;
       name?: string | null;
       agent_override?: string | null;
@@ -343,6 +352,15 @@ export class BindingStore {
       this.db
         .prepare("UPDATE direct_sessions SET last_prompt = ?, updated_at = ? WHERE root_id = ?")
         .run(patch.last_prompt, Date.now(), rootId);
+    }
+    if (patch.last_command !== undefined) {
+      this.db
+        .prepare("UPDATE direct_sessions SET last_command = ?, updated_at = ? WHERE root_id = ?")
+        .run(
+          patch.last_command === null ? null : JSON.stringify(patch.last_command),
+          Date.now(),
+          rootId,
+        );
     }
     if (patch.loop_prompt !== undefined) {
       this.db
@@ -470,6 +488,7 @@ function rowToDirectSession(row: Record<string, unknown>): DirectSession {
     seen_ids: parseSeenIds(row.seen_ids),
     card_message_id: typeof row.card_message_id === "string" ? row.card_message_id : null,
     last_prompt: typeof row.last_prompt === "string" ? row.last_prompt : null,
+    last_command: parseLastCommand(row.last_command),
     loop_prompt: typeof row.loop_prompt === "string" ? row.loop_prompt : null,
     agent_override: typeof row.agent_override === "string" ? row.agent_override : null,
     model_override: typeof row.model_override === "string" ? row.model_override : null,
@@ -481,6 +500,17 @@ function rowToDirectSession(row: Record<string, unknown>): DirectSession {
     total_tokens: typeof row.total_tokens === "number" ? row.total_tokens : 0,
     updated_at: typeof row.updated_at === "number" ? row.updated_at : 0,
   };
+}
+
+function parseLastCommand(raw: unknown): DirectLastCommand | null {
+  if (typeof raw !== "string" || raw === "") return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed.name !== "string" || parsed.name === "") return null;
+    return { name: parsed.name, text: typeof parsed.text === "string" ? parsed.text : "" };
+  } catch {
+    return null;
+  }
 }
 
 function parseSeenIds(raw: unknown): string[] {

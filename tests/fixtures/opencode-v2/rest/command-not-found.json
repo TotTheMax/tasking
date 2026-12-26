@@ -1,0 +1,5 @@
+{
+  "_tag": "CommandNotFoundError",
+  "command": "zzz_does_not_exist",
+  "message": "Command not found: zzz_does_not_exist"
+}

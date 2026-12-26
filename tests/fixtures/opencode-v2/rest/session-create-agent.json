@@ -1,0 +1,24 @@
+{
+  "data": {
+    "id": "ses_d870af81effeYIbpS52cKmXej0",
+    "projectID": "ed369c224d2cdc88e8ca9b16183760f8b50674db",
+    "cost": 0,
+    "tokens": {
+      "input": 0,
+      "output": 0,
+      "reasoning": 0,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    },
+    "time": {
+      "created": 1797325653987,
+      "updated": 1797325653987
+    },
+    "title": "agent-fixture-probe",
+    "location": {
+      "directory": "/tmp/opencode/compact-probe"
+    }
+  }
+}

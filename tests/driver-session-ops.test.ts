@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { apiFailureInfo } from "../src/driver/api-client.js";
 import {
   type ApiExecFn,
   type ApiExecResult,
+  commandSession,
+  compactSession,
   createSession,
   deleteSession,
   getSession,
   interruptSession,
+  listCommands,
   listPendingPermissions,
   listSessionMessages,
   promptSession,
@@ -16,12 +20,17 @@ import {
 } from "../src/driver/session-ops.js";
 import {
   assistantMessage,
+  commandListResponse,
+  commandNotFoundOutput,
+  conflictErrorOutput,
   interruptResponse,
   messageListResponse,
   modelRef,
   permission,
   permissionListResponse,
+  sessionCompactResponse,
   sessionCreateResponse,
+  sessionGetAgentResponse,
   sessionGetResponse,
   sessionGetRunningResponse,
   userMessage,
@@ -75,6 +84,20 @@ describe("resolved model read-back", () => {
     ]);
     const session = await getSession(exec, base, "ses_1");
     expect(session.model).toBeUndefined();
+  });
+});
+
+describe("session agent read-back", () => {
+  it("reads agent from the captured session.get payload", async () => {
+    const { exec } = recorder([sessionGetAgentResponse()]);
+    const session = await getSession(exec, base, "ses_agent");
+    expect(session.agent).toBe("build");
+  });
+
+  it("tolerates a create response without agent", async () => {
+    const { exec } = recorder([sessionCreateResponse()]);
+    const session = await createSession(exec, { ...base, directory: "/w", autoApprove: false });
+    expect(session.agent).toBeUndefined();
   });
 });
 
@@ -271,5 +294,82 @@ describe("session operations", () => {
     expect(messages).toHaveLength(2);
     expect(messages[0]?.id).toBe("msg_1");
     expect(captured.args[0]?.[2]).toBe("session.message.list");
+  });
+});
+
+describe("opencode commands and session compaction", () => {
+  it("listCommands passes location[directory] and parses name/description", async () => {
+    const { exec, captured } = recorder([commandListResponse()]);
+    const list = await listCommands(exec, base, "/repos/tasking");
+    expect(captured.args[0]).toContain("command.list");
+    expect(captured.args[0]).toContain("--param");
+    expect(captured.args[0]).toContain("location[directory]=/repos/tasking");
+    expect(list.some((c) => c.name === "review" && c.description !== undefined)).toBe(true);
+    expect(list[0]).toEqual({ name: "init", description: "guided AGENTS.md setup" });
+  });
+
+  it("commandSession sends session.command with sessionID and name/text body", async () => {
+    const { exec, captured } = recorder([""]);
+    await commandSession(exec, base, "ses_1", { name: "review", text: "HEAD~1" });
+    const args = captured.args[0] ?? [];
+    expect(args[2]).toBe("session.command");
+    expect(args).toContain("sessionID=ses_1");
+    expect(args[args.indexOf("--data") + 1]).toBe('{"name":"review","text":"HEAD~1"}');
+  });
+
+  it("commandSession preserves CommandNotFoundError classification", async () => {
+    const exec: ApiExecFn = async () => ({
+      exitCode: 1,
+      stdout: commandNotFoundOutput({ command: "nope", message: "Command not found: nope" }),
+      stderr: "HTTP 404 Not Found",
+      timedOut: false,
+    });
+    const err = await commandSession(exec, base, "ses_1", { name: "nope", text: "" }).catch(
+      (e: unknown) => e,
+    );
+    const info = apiFailureInfo(err);
+    expect(info?.tag).toBe("CommandNotFoundError");
+    expect(info?.status).toBe(404);
+  });
+
+  it("compactSession sends id/delivery and parses the inbox item", async () => {
+    const { exec, captured } = recorder([
+      sessionCompactResponse({ id: "msg_tasking_compact_x", delivery: "queue" }),
+    ]);
+    const res = await compactSession(exec, base, "ses_1", {
+      id: "msg_tasking_compact_x",
+      delivery: "queue",
+    });
+    const args = captured.args[0] ?? [];
+    expect(args[2]).toBe("session.compact");
+    expect(args).toContain("sessionID=ses_1");
+    expect(args[args.indexOf("--data") + 1]).toBe(
+      '{"id":"msg_tasking_compact_x","delivery":"queue"}',
+    );
+    expect(res).toEqual({
+      id: "msg_tasking_compact_x",
+      delivery: "queue",
+      createdAt: 1797000000000,
+    });
+  });
+
+  it("compactSession always sends an object body", async () => {
+    const { exec, captured } = recorder([sessionCompactResponse()]);
+    await compactSession(exec, base, "ses_1");
+    const args = captured.args[0] ?? [];
+    expect(args[args.indexOf("--data") + 1]).toBe("{}");
+  });
+
+  it("compactSession preserves ConflictError classification", async () => {
+    const exec: ApiExecFn = async () => ({
+      exitCode: 1,
+      stdout: conflictErrorOutput(),
+      stderr: "HTTP 409 Conflict",
+      timedOut: false,
+    });
+    const err = await compactSession(exec, base, "ses_1", { id: "msg_x" }).catch((e: unknown) => e);
+    const info = apiFailureInfo(err);
+    expect(info?.tag).toBe("ConflictError");
+    expect(info?.status).toBe(409);
   });
 });

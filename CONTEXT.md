@@ -300,6 +300,26 @@ _Avoid_: 权限弹窗, permission prompt, approval dialog
 The session-level decision of whether `ask` permissions pend for approval or run without asking — the v2 replacement for v1's `--auto` flag. Open (allow-all session ruleset) / once (open until the next turn boundary) / default (follow the workspace's own rules); toggled by the card buttons and `/auto`, applied through `session.update`.
 _Avoid_: auto mode, --auto, bypass
 
+**OpenCode command**:
+A prompt-template command defined by opencode (built-in or from a command file/config), resolved by name from opencode's command registry; distinct from tasking's own commands.
+_Avoid_: builtin command, custom command, slash command
+
+**Tasking command**:
+A slash command whose parsing and behavior are owned by tasking itself (e.g. `/agent`, `/new`) and never delegated to opencode's command registry.
+_Avoid_: system command, native command
+
+**Session action (会话动作)**:
+An opencode session operation that tasking exposes as a slash command with a reserved name, executed through a dedicated session API rather than the command registry; currently only compact.
+_Avoid_: TUI command, action command
+
+**Command turn (命令轮次)**:
+A direct-session turn submitted by an OpenCode command rather than a prompt; it shares the queue, turn card, and settlement of prompt turns.
+_Avoid_: command execution, command run
+
+**Compact summary (压缩摘要)**:
+The structured summary text in a completed compaction message recording what the compacted conversation retained; shown to the user when manual compaction finishes.
+_Avoid_: compression result, compacted text
+
 ### Interaction surfaces (交互面)
 
 **回访路径 (revisit path)**:

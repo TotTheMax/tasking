@@ -281,3 +281,142 @@ export function renderForwardedComment(
   const prefix = isAgent ? "🤖 agent" : `💬 ${authorName ?? "someone"} (Jira)`;
   return `${prefix}:\n${text}`;
 }
+
+export interface DirectSlashCommand {
+  token: string;
+  name: string;
+  args: string;
+}
+
+export function parseSlashCommand(text: string): DirectSlashCommand | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const body = trimmed.slice(1);
+  if (body === "") return null;
+  const ws = body.search(/\s/);
+  const name = ws === -1 ? body : body.slice(0, ws);
+  if (name === "") return null;
+  const args = ws === -1 ? "" : body.slice(ws + 1).trimStart();
+  return { token: `/${name}`, name, args };
+}
+
+export type ParsedCmd = { kind: "list" } | { kind: "run"; name: string; args: string };
+
+export function parseCmd(text: string): ParsedCmd | null {
+  const parsed = parseSlashCommand(text);
+  if (!parsed || parsed.name !== "cmd") return null;
+  const rest = parsed.args.trim();
+  if (rest === "") return { kind: "list" };
+  const ws = rest.search(/\s/);
+  const rawName = ws === -1 ? rest : rest.slice(0, ws);
+  const args = ws === -1 ? "" : rest.slice(ws + 1).trimStart();
+  const name = rawName.replace(/^\/+/, "");
+  if (name === "") return { kind: "list" };
+  return { kind: "run", name, args };
+}
+
+export type ParsedCompact =
+  | { kind: "request"; delivery: "steer" | "queue" | null }
+  | { kind: "invalid"; reason: string };
+
+export function parseCompact(text: string): ParsedCompact | null {
+  const parsed = parseSlashCommand(text);
+  if (!parsed || parsed.name !== "compact") return null;
+  const arg = parsed.args.trim();
+  if (arg === "") return { kind: "request", delivery: null };
+  if (arg === "steer" || arg === "queue") return { kind: "request", delivery: arg };
+  return { kind: "invalid", reason: "用法：/compact [steer|queue]" };
+}
+
+export interface DirectCommandHelpEntry {
+  names: string[];
+  lines: string[];
+}
+
+export const DIRECT_COMMAND_HELP_ENTRIES: DirectCommandHelpEntry[] = [
+  {
+    names: ["help", "?"],
+    lines: ["`/help` → 本帮助"],
+  },
+  {
+    names: ["cmd"],
+    lines: ["`/cmd` → 列出并执行 opencode 命令"],
+  },
+  {
+    names: ["compact"],
+    lines: ["`/compact [steer|queue]` → 压缩当前会话上下文"],
+  },
+  {
+    names: ["collect", "send", "cancel"],
+    lines: ["`/collect` → 收集多条消息；`/send` 提交为一轮；`/cancel` 丢弃"],
+  },
+  {
+    names: ["auto"],
+    lines: ["`/auto [on|once|off|reset]` → 本会话权限姿态（下一轮生效）"],
+  },
+  {
+    names: ["loop"],
+    lines: [
+      "`/loop on [N]` → 为下一条任务开启自动续跑；`/loop start` 立即继续；`/loop off` 关闭",
+      "`/loop prompt <文本>` → 设置续跑提示词（`reset` 恢复默认）",
+    ],
+  },
+  {
+    names: ["name"],
+    lines: ["`/name <文本>` → 会话改名（卡片头部与 TUI）"],
+  },
+  {
+    names: ["agent", "model"],
+    lines: ["`/agent <name>` · `/model <name>` → 切换 agent/model（`reset` 恢复）"],
+  },
+  {
+    names: ["new"],
+    lines: ["`/new` → 清空上下文开启新会话"],
+  },
+  {
+    names: ["status"],
+    lines: ["`/status` → 查看会话状态"],
+  },
+  {
+    names: ["stop"],
+    lines: ["`/stop` → 中断当前任务（含清空排队）"],
+  },
+  {
+    names: ["done"],
+    lines: ["`/done` → 结束会话"],
+  },
+];
+
+export const DIRECT_RESERVED_COMMANDS = [
+  "/help",
+  "/?",
+  "/done",
+  "/stop",
+  "/collect",
+  "/send",
+  "/cancel",
+  "/name",
+  "/status",
+  "/new",
+  "/auto",
+  "/agent",
+  "/model",
+  "/loop",
+  "/cmd",
+  "/compact",
+] as const;
+
+export type DirectReservedCommand = (typeof DIRECT_RESERVED_COMMANDS)[number];
+
+export function isDirectReservedCommand(token: string): token is DirectReservedCommand {
+  return (DIRECT_RESERVED_COMMANDS as readonly string[]).includes(token);
+}
+
+export function directCommandHelpLines(): string[] {
+  return DIRECT_COMMAND_HELP_ENTRIES.flatMap((entry) => entry.lines);
+}
+
+export function directUnknownCommandText(): string {
+  const names = DIRECT_RESERVED_COMMANDS.filter((name) => name !== "/?").join(" ");
+  return `未知命令。tasking 命令见 /help（${names}），opencode 命令见 /cmd。`;
+}

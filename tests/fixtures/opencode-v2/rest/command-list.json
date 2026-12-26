@@ -1,0 +1,83 @@
+{
+  "location": {
+    "directory": "/home/xjiang3/workspace/repo/github/tasking"
+  },
+  "data": [
+    {
+      "name": "init",
+      "description": "guided AGENTS.md setup"
+    },
+    {
+      "name": "review",
+      "description": "review changes [commit|branch|pr], defaults to uncommitted"
+    },
+    {
+      "name": "goal",
+      "description": "keep working until an objective is met [pause|resume|clear]"
+    },
+    {
+      "name": "automation",
+      "description": "create an automation, or list, pause, resume and delete this project's automations"
+    },
+    {
+      "name": "edit-here",
+      "description": "Apply a requested change near the current VSCode cursor"
+    },
+    {
+      "name": "explain-here",
+      "description": "Explain code near the current VSCode cursor"
+    },
+    {
+      "name": "fix-here",
+      "description": "Fix code near the current VSCode cursor"
+    },
+    {
+      "name": "opsx-grill-with-docs",
+      "description": "A relentless interview to sharpen a plan or design, which also creates docs (ADR's and glossary) as we go."
+    },
+    {
+      "name": "opsx-implement",
+      "description": "Implement a piece of work based on an OpenSpec change, spec, or tickets — with code review built in."
+    },
+    {
+      "name": "opsx-propose-with-tdd",
+      "description": "Propose a new change - create it and generate all artifacts in one step, with TDD guidance for task structure"
+    },
+    {
+      "name": "review-here",
+      "description": "Review code near the current VSCode cursor"
+    },
+    {
+      "name": "vscode-context",
+      "description": "Inject current VSCode editor context"
+    },
+    {
+      "name": "opsx-apply",
+      "description": "Implement tasks from an OpenSpec change (Experimental)"
+    },
+    {
+      "name": "opsx-archive",
+      "description": "Archive a completed change in the experimental workflow"
+    },
+    {
+      "name": "opsx-bulk-archive",
+      "description": "Archive multiple completed changes at once"
+    },
+    {
+      "name": "opsx-explore",
+      "description": "Enter explore mode - think through ideas, investigate problems, clarify requirements"
+    },
+    {
+      "name": "opsx-propose",
+      "description": "Propose a new change - create it and generate all artifacts in one step"
+    },
+    {
+      "name": "opsx-sync",
+      "description": "Sync delta specs from a change to main specs"
+    },
+    {
+      "name": "opsx-verify",
+      "description": "Verify implementation matches change artifacts before archiving"
+    }
+  ]
+}

@@ -30,6 +30,13 @@ const TEMPLATES = {
   interrupt: load<Record<string, unknown>>("interrupt"),
   modelList: load<Record<string, unknown>>("model-list"),
   modelDefault: load<Record<string, unknown>>("model-default"),
+  commandList: load<Record<string, unknown>>("command-list"),
+  sessionGetAgent: load<Record<string, unknown>>("session-get-agent"),
+  commandNotFound: load<Record<string, unknown>>("command-not-found"),
+  conflictError: load<Record<string, unknown>>("conflict-error"),
+  sessionCompact: load<Record<string, unknown>>("session-compact"),
+  compactionCompleted: load<Record<string, unknown>>("message-list-compaction-completed"),
+  compactionFailed: load<Record<string, unknown>>("message-list-compaction-failed"),
 };
 
 function clone<T>(value: T): T {
@@ -42,6 +49,10 @@ function dataOf(template: Record<string, unknown>): Record<string, unknown> {
 
 export function sessionCreateResponse(overrides: Record<string, unknown> = {}): string {
   return JSON.stringify({ data: { ...dataOf(TEMPLATES.sessionCreate), ...overrides } });
+}
+
+export function sessionGetAgentResponse(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({ data: { ...dataOf(TEMPLATES.sessionGetAgent), ...overrides } });
 }
 
 export function sessionGetResponse(overrides: Record<string, unknown> = {}): string {
@@ -228,4 +239,37 @@ export function sessionActiveResponse(sessionIds: string[]): string {
 
 export function interruptResponse(): string {
   return JSON.stringify(clone(TEMPLATES.interrupt));
+}
+
+export function commandListResponse(entries?: Array<Record<string, unknown>>): string {
+  const template = clone(TEMPLATES.commandList);
+  if (entries !== undefined) template.data = entries;
+  return JSON.stringify(template);
+}
+
+export function commandNotFoundOutput(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({ ...clone(TEMPLATES.commandNotFound), ...overrides });
+}
+
+export function conflictErrorOutput(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({ ...clone(TEMPLATES.conflictError), ...overrides });
+}
+
+export function sessionCompactResponse(overrides: Record<string, unknown> = {}): string {
+  const data = clone(TEMPLATES.sessionCompact.data as Record<string, unknown>);
+  return JSON.stringify({ data: { ...data, ...overrides } });
+}
+
+export function compactionCompletedMessage(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const template = clone(TEMPLATES.compactionCompleted.data as Array<Record<string, unknown>>)[0];
+  return { ...clone(template ?? {}), ...overrides };
+}
+
+export function compactionFailedMessage(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const template = clone(TEMPLATES.compactionFailed.data as Array<Record<string, unknown>>)[0];
+  return { ...clone(template ?? {}), ...overrides };
 }

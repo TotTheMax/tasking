@@ -1,10 +1,12 @@
 import { ApiError, type ApiExecFn, execApi } from "./api-client.js";
 import {
+  type CommandRequest,
   type PendingPermission,
   type PermissionDecision,
   type ResolvedModel,
   type SessionMessage,
   type SessionOpBase,
+  commandSession,
   createSession,
   getSession,
   interruptSession,
@@ -243,6 +245,21 @@ export function diffMessagesToEvents(
   let contextTokens = 0;
   const ordered = [...messages].sort((a, b) => messageSortKey(a) - messageSortKey(b));
   for (const message of ordered) {
+    if (message.type === "compaction") {
+      const status = message.status;
+      if (status !== "completed" && status !== "failed") continue;
+      const prev = parseSeen(seen.get(message.id));
+      if (prev.tokensCounted) continue;
+      const { usage: msgUsage, hasTokens } = messageTokensUsage(message);
+      if (hasTokens) {
+        usage.input_tokens += msgUsage.input_tokens;
+        usage.output_tokens += msgUsage.output_tokens;
+        usage.total_tokens += msgUsage.total_tokens;
+        events.push({ type: "step_usage", usage: msgUsage });
+        seen.set(message.id, JSON.stringify({ k: prev.keys, t: 1 }));
+      }
+      continue;
+    }
     if (message.type !== "assistant") continue;
     if (!messageSettled(message)) continue;
     const prev = parseSeen(seen.get(message.id));
@@ -285,7 +302,9 @@ export interface TurnDriverOptions {
   exec: ApiExecFn;
   base: SessionOpBase;
   directory: string;
-  prompt: string;
+  prompt?: string;
+  command?: CommandRequest;
+  onSubmitted?: () => void | Promise<void>;
   sessionId: string | null;
   createOptions: {
     model?: string | null;
@@ -330,6 +349,7 @@ export interface TurnResult {
   error: string | null;
   contextTokens?: number;
   model?: ResolvedModel;
+  agent?: string | null;
   settledBy?: TurnSettlement;
   anchorSeen?: boolean;
   promptMessageId?: string | null;
@@ -351,6 +371,10 @@ export async function runTurn(opts: TurnDriverOptions): Promise<TurnResult> {
   let anchorSeen = false;
   let anchorLostNotified = false;
   let resolvedModel: ResolvedModel | undefined;
+  let resolvedAgent: string | null | undefined;
+  const noteAgent = (candidate: string | null | undefined): void => {
+    if (candidate !== undefined) resolvedAgent = candidate;
+  };
   const noteModel = (candidate: ResolvedModel | undefined): void => {
     if (!candidate) return;
     const same =
@@ -376,6 +400,7 @@ export async function runTurn(opts: TurnDriverOptions): Promise<TurnResult> {
       });
       sessionId = session.id;
       noteModel(session.model);
+      noteAgent(session.agent);
       opts.onSessionCreated?.(sessionId);
     }
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -384,6 +409,7 @@ export async function runTurn(opts: TurnDriverOptions): Promise<TurnResult> {
         staleOutcome = baseline.outcome;
         baselineIdleAt = baseline.idleAt ?? null;
         noteModel(baseline.model);
+        noteAgent(baseline.agent);
         baselineIds = new Set(
           (await listSessionMessages(opts.exec, opts.base, sessionId)).map((m) => m.id),
         );
@@ -398,14 +424,25 @@ export async function runTurn(opts: TurnDriverOptions): Promise<TurnResult> {
         previousIds = null;
       }
     }
-    promptMessageID = await promptSession(opts.exec, opts.base, sessionId, opts.prompt);
+    if (opts.command !== undefined) {
+      await commandSession(opts.exec, opts.base, sessionId, opts.command);
+    } else {
+      promptMessageID = await promptSession(opts.exec, opts.base, sessionId, opts.prompt ?? "");
+    }
+    try {
+      await opts.onSubmitted?.();
+    } catch {
+      void 0;
+    }
   } catch (e) {
+    if (opts.command !== undefined) throw e;
     return {
       status: "error",
       sessionId: sessionId ?? "",
       usage,
       error: e instanceof Error ? e.message : String(e),
       ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(resolvedAgent !== undefined ? { agent: resolvedAgent } : {}),
       promptMessageId: promptMessageID,
     };
   }
@@ -456,6 +493,7 @@ export async function runTurn(opts: TurnDriverOptions): Promise<TurnResult> {
       error: reason,
       contextTokens,
       ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(resolvedAgent !== undefined ? { agent: resolvedAgent } : {}),
       settledBy,
       anchorSeen,
       promptMessageId: promptMessageID,
@@ -482,6 +520,7 @@ export async function runTurn(opts: TurnDriverOptions): Promise<TurnResult> {
       outcome = session.outcome;
       sessionIdleAt = session.idleAt ?? null;
       noteModel(session.model);
+      noteAgent(session.agent);
       let pending: PendingPermission[] = [];
       try {
         pending = await listPendingPermissions(opts.exec, opts.base, sessionId);
@@ -647,6 +686,7 @@ export async function runTurn(opts: TurnDriverOptions): Promise<TurnResult> {
         error: turnErrorMessage(latestMessages) ?? fallback,
         contextTokens,
         ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(resolvedAgent !== undefined ? { agent: resolvedAgent } : {}),
         settledBy: "permission_stalled",
         anchorSeen,
         promptMessageId: promptMessageID,
@@ -661,6 +701,7 @@ export async function runTurn(opts: TurnDriverOptions): Promise<TurnResult> {
           error: null,
           contextTokens,
           ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(resolvedAgent !== undefined ? { agent: resolvedAgent } : {}),
           settledBy: settledBy ?? "outcome",
           anchorSeen,
           promptMessageId: promptMessageID,
@@ -676,6 +717,7 @@ export async function runTurn(opts: TurnDriverOptions): Promise<TurnResult> {
           error: turnErrorMessage(latestMessages) ?? fallback,
           contextTokens,
           ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(resolvedAgent !== undefined ? { agent: resolvedAgent } : {}),
           settledBy: settledBy ?? "outcome",
           anchorSeen,
           promptMessageId: promptMessageID,
@@ -689,6 +731,7 @@ export async function runTurn(opts: TurnDriverOptions): Promise<TurnResult> {
           error: "interrupted",
           contextTokens,
           ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(resolvedAgent !== undefined ? { agent: resolvedAgent } : {}),
           settledBy: settledBy ?? "outcome",
           anchorSeen,
           promptMessageId: promptMessageID,

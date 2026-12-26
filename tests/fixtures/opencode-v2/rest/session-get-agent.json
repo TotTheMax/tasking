@@ -1,0 +1,34 @@
+{
+  "data": {
+    "id": "ses_da67d67d9ffe8srXmSvSutRQbf",
+    "projectID": "297a947b167ec10a4e205978b67220ae39e233b3",
+    "agent": "build",
+    "model": {
+      "id": "deepseek-v4.1-flash",
+      "providerID": "opencode-go",
+      "variant": "default"
+    },
+    "cost": 0,
+    "tokens": {
+      "input": 979137,
+      "output": 102910,
+      "reasoning": 126655,
+      "cache": {
+        "read": 43980032,
+        "write": 0
+      }
+    },
+    "outcome": "succeeded",
+    "time": {
+      "created": 1796798060592,
+      "updated": 1797325594126,
+      "busy": 1797325590802,
+      "idle": 1797325457841,
+      "viewed": 1797324070167
+    },
+    "title": "Tasking 接入 opencode 命令的可行性",
+    "location": {
+      "directory": "/home/xjiang3/workspace/repo/github/tasking"
+    }
+  }
+}

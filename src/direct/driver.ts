@@ -2,6 +2,7 @@ import type { ApiExecFn } from "../driver/api-client.js";
 
 import {
   ALLOW_ALL_RULES,
+  type CommandRequest,
   type PendingPermission,
   createSession,
   setSessionPermissions,
@@ -15,6 +16,8 @@ export interface DirectTurnRequest {
   serverUrl: string | null;
   directory: string;
   prompt: string;
+  commandRequest?: CommandRequest;
+  onSubmitted?: () => void | Promise<void>;
   sessionId: string | null;
   autoApprove: boolean;
   postureOpen: boolean;
@@ -100,6 +103,8 @@ export function createDefaultTurnDriver(exec: ApiExecFn): DirectTurnDriver {
       base,
       directory: request.directory,
       prompt: request.prompt,
+      ...(request.commandRequest !== undefined ? { command: request.commandRequest } : {}),
+      ...(request.onSubmitted !== undefined ? { onSubmitted: request.onSubmitted } : {}),
       sessionId,
       createOptions: {
         model: request.model,

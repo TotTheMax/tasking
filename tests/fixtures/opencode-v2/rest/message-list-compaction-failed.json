@@ -1,0 +1,27 @@
+{
+  "data": [
+    {
+      "id": "msg_compact_failed_1",
+      "time": {
+        "created": 1797000002000
+      },
+      "type": "compaction",
+      "status": "failed",
+      "reason": "manual",
+      "error": {
+        "type": "compaction.failed",
+        "message": "Compaction summary was blocked by the provider"
+      },
+      "cost": 0.01,
+      "tokens": {
+        "input": 12000,
+        "output": 850,
+        "reasoning": 300,
+        "cache": {
+          "read": 9000,
+          "write": 0
+        }
+      }
+    }
+  ]
+}

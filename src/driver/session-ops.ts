@@ -61,6 +61,7 @@ export interface SessionInfo {
   updatedAt?: number | null;
   idleAt?: number | null;
   model?: ResolvedModel;
+  agent?: string | null;
 }
 
 export interface PendingPermission {
@@ -120,6 +121,7 @@ export async function createSession(
     outcome: (payload.outcome as string | null) ?? null,
     ...(tokens ? { tokens } : {}),
     ...(payload.model !== undefined ? { model: parseResolvedModel(payload.model) } : {}),
+    ...(typeof payload.agent === "string" ? { agent: payload.agent } : {}),
   };
 }
 
@@ -153,6 +155,102 @@ export async function promptSession(
   return typeof id === "string" && id !== "" ? id : null;
 }
 
+export interface CommandInfo {
+  name: string;
+  description?: string;
+}
+
+export async function listCommands(
+  exec: ApiExecFn,
+  base: SessionOpBase,
+  directory: string,
+): Promise<CommandInfo[]> {
+  const res = await execApi(
+    {
+      command: base.command,
+      serverUrl: base.serverUrl,
+      operation: "command.list",
+      params: { "location[directory]": directory },
+    },
+    exec,
+  );
+  const list = Array.isArray(res?.data) ? (res.data as unknown[]) : [];
+  const out: CommandInfo[] = [];
+  for (const entry of list) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const record = entry as Record<string, unknown>;
+    if (typeof record.name !== "string" || record.name === "") continue;
+    out.push({
+      name: record.name,
+      ...(typeof record.description === "string" ? { description: record.description } : {}),
+    });
+  }
+  return out;
+}
+
+export interface CommandRequest {
+  name: string;
+  text: string;
+}
+
+export async function commandSession(
+  exec: ApiExecFn,
+  base: SessionOpBase,
+  sessionID: string,
+  request: CommandRequest,
+): Promise<void> {
+  await execApi(
+    {
+      command: base.command,
+      serverUrl: base.serverUrl,
+      operation: "session.command",
+      params: { sessionID },
+      data: { name: request.name, text: request.text },
+    },
+    exec,
+  );
+}
+
+export interface CompactionRequest {
+  id?: string;
+  delivery?: "steer" | "queue";
+}
+
+export interface CompactionResult {
+  id: string;
+  delivery: "steer" | "queue";
+  createdAt: number;
+}
+
+export async function compactSession(
+  exec: ApiExecFn,
+  base: SessionOpBase,
+  sessionID: string,
+  request: CompactionRequest = {},
+): Promise<CompactionResult> {
+  const data: Record<string, unknown> = {};
+  if (request.id !== undefined) data.id = request.id;
+  if (request.delivery !== undefined) data.delivery = request.delivery;
+  const res = await execApi(
+    {
+      command: base.command,
+      serverUrl: base.serverUrl,
+      operation: "session.compact",
+      params: { sessionID },
+      data,
+      timeoutMs: 30000,
+    },
+    exec,
+  );
+  const payload = asRecord(res?.data);
+  const time = asRecord(payload.time);
+  return {
+    id: String(payload.id ?? ""),
+    delivery: payload.delivery === "queue" ? "queue" : "steer",
+    createdAt: typeof time.created === "number" ? time.created : 0,
+  };
+}
+
 export async function getSession(
   exec: ApiExecFn,
   base: SessionOpBase,
@@ -179,6 +277,7 @@ export async function getSession(
     updatedAt,
     idleAt,
     ...(payload.model !== undefined ? { model: parseResolvedModel(payload.model) } : {}),
+    ...(typeof payload.agent === "string" ? { agent: payload.agent } : {}),
   };
 }
 

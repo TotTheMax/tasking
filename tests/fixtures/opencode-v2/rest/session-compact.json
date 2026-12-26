@@ -1,0 +1,12 @@
+{
+  "data": {
+    "id": "msg_tasking_compact_fixture",
+    "sessionID": "ses_fixture",
+    "time": {
+      "created": 1797000000000
+    },
+    "type": "compaction",
+    "payload": {},
+    "delivery": "steer"
+  }
+}

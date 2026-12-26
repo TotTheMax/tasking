@@ -359,6 +359,25 @@ describe("DirectSessionStore (direct_sessions table)", () => {
     expect(s?.last_prompt).toBe("帮我跑测试");
   });
 
+  it("persists and clears the last opencode command for retry", () => {
+    store.upsertDirectSession({
+      root_id: "om_cmd",
+      chat_id: "oc_c",
+      project: null,
+      path: "/x",
+      session_id: null,
+      status: "idle",
+    });
+    expect(store.getDirectSession("om_cmd")?.last_command).toBeNull();
+    store.updateDirectSession("om_cmd", { last_command: { name: "review", text: "HEAD~1" } });
+    expect(store.getDirectSession("om_cmd")?.last_command).toEqual({
+      name: "review",
+      text: "HEAD~1",
+    });
+    store.updateDirectSession("om_cmd", { last_command: null });
+    expect(store.getDirectSession("om_cmd")?.last_command).toBeNull();
+  });
+
   it("persists the auto-continue prompt override", () => {
     store.upsertDirectSession({
       root_id: "om_loop",
@@ -464,6 +483,7 @@ describe("BindingStore direct_sessions migration", () => {
       expect(updated?.total_tokens).toBe(3);
       expect(updated?.card_message_id).toBeNull();
       expect(updated?.last_prompt).toBeNull();
+      expect(updated?.last_command).toBeNull();
       expect(updated?.loop_prompt).toBeNull();
       expect(updated?.agent_override).toBeNull();
       expect(updated?.auto_approve_override).toBeNull();

@@ -6,25 +6,49 @@ import {
   type FeishuPolledMessage,
   toSecondsStr,
 } from "../adapters/feishu/source.js";
-import type { BindingStore, DirectSession } from "../bridge/binding-store.js";
-import { parseChat, parseLoop } from "../bridge/commands.js";
+import type { BindingStore, DirectLastCommand, DirectSession } from "../bridge/binding-store.js";
+import {
+  type DirectReservedCommand,
+  type ParsedCmd,
+  directCommandHelpLines,
+  directUnknownCommandText,
+  isDirectReservedCommand,
+  parseChat,
+  parseCmd,
+  parseCompact,
+  parseLoop,
+  parseSlashCommand,
+} from "../bridge/commands.js";
 import { readTaskingVersion } from "../cli/version.js";
 import {
   AUTO_CONTINUE_PROMPT_MAX_CHARS,
   type DirectConfig,
   type EffectiveConfig,
 } from "../config/config-types.js";
-import { type ApiExecFn, defaultApiExec, describeApiCommand } from "../driver/api-client.js";
+import {
+  type ApiExecFn,
+  apiFailureInfo,
+  defaultApiExec,
+  describeApiCommand,
+} from "../driver/api-client.js";
 import { ApprovalCoordinator, type ApprovalRequest } from "../driver/approval.js";
-import type { PendingPermission, PermissionDecision } from "../driver/session-ops.js";
+import type {
+  PendingPermission,
+  PermissionDecision,
+  SessionMessage,
+  SessionOpBase,
+} from "../driver/session-ops.js";
 import {
   ALLOW_ALL_RULES,
+  compactSession,
   formatResolvedModel,
+  listCommands,
+  listSessionMessages,
   modelDriftMessage,
   replyPermission,
   setSessionPermissions,
 } from "../driver/session-ops.js";
-import type { TurnDriverEvent } from "../driver/turn-driver.js";
+import { type TurnDriverEvent, diffMessagesToEvents } from "../driver/turn-driver.js";
 import type { ActivityEvent } from "../observability/activity-store.js";
 import type { Logger } from "../observability/logger.js";
 import { TaskingError, toTaskingError } from "../shared/errors.js";
@@ -49,6 +73,7 @@ import {
   type TurnCardState,
   type TurnCardToolEvent,
   buildApprovalCard,
+  buildCompactionSummaryCard,
   buildCompletionCard,
   buildInfoCard,
   buildTurnCard,
@@ -125,8 +150,20 @@ import { translate } from "../translate/locale.js";
 
 export type { CardActionReply };
 
+type QueuedTurn =
+  | { kind: "prompt"; text: string }
+  | { kind: "command"; name: string; text: string };
+
+interface CompactionWatch {
+  requestId: string;
+  sessionId: string;
+  startedAt: number;
+  timer: NodeJS.Timeout | null;
+  stopped: boolean;
+}
+
 interface SessionRuntime {
-  queue: string[];
+  queue: QueuedTurn[];
   turnInFlight: boolean;
   abort: AbortController | null;
   stopRequested: boolean;
@@ -160,6 +197,7 @@ interface SessionRuntime {
   lastCardError: "retryable" | "permanent" | null;
   autoContinue: AutoContinueState | null;
   autoContinueBudget: number | null;
+  compactWatch: CompactionWatch | null;
 }
 
 interface TurnStats {
@@ -178,6 +216,32 @@ export function isDirectEnabled(config: EffectiveConfig): boolean {
 }
 
 const defaultDriverFor = (exec: ApiExecFn): DirectTurnDriver => createDefaultTurnDriver(exec);
+
+function compactRequestId(messageId: string): string {
+  const safe = messageId.replace(/[^A-Za-z0-9_-]/g, "_");
+  return `msg_tasking_compact_${safe === "" ? "anonymous" : safe}`;
+}
+
+function commandSubmitFailureText(name: string, error: unknown): string {
+  const info = apiFailureInfo(error);
+  if (info?.tag === "CommandNotFoundError") {
+    return `未找到 opencode 命令 ${name}。发送 /cmd 查看可用命令。`;
+  }
+  const detail = info?.apiMessage ?? toTaskingError(error).message;
+  return `命令 ${name} 执行失败：${detail}`;
+}
+
+function takeNextQueued(queue: QueuedTurn[]): QueuedTurn | null {
+  const first = queue.shift();
+  if (!first) return null;
+  if (first.kind === "command") return first;
+  const parts = [first.text];
+  while (queue.length > 0 && queue[0]?.kind === "prompt") {
+    const next = queue.shift();
+    if (next?.kind === "prompt") parts.push(next.text);
+  }
+  return { kind: "prompt", text: parts.join("\n---\n") };
+}
 
 function approvalCardResolution(
   state: "replied" | "expired" | "cancelled" | "external" | "pending",
@@ -220,6 +284,45 @@ export class DirectSessionManager {
   private ttlTimer: NodeJS.Timeout | null = null;
   private activeTurns = 0;
   private readonly waiters: Array<() => void> = [];
+  private readonly directCommandHandlers: Record<
+    DirectReservedCommand,
+    (session: DirectSession, trimmed: string, m: FeishuPolledMessage) => Promise<void>
+  > = {
+    "/done": (session) => this.executeDone(session),
+    "/stop": (session) => this.executeStop(session),
+    "/help": (session) => this.replyInfoCard(session, this.helpCard(), renderChatHelp("thread")),
+    "/?": (session) => this.replyInfoCard(session, this.helpCard(), renderChatHelp("thread")),
+    "/collect": (session) => this.executeCollect(session),
+    "/send": (session) => this.executeSend(session),
+    "/cancel": (session) => this.executeCancel(session),
+    "/name": (session, trimmed) => this.executeName(session, trimmed),
+    "/status": (session) => this.replyStatus(session),
+    "/new": (session) => this.executeNew(session),
+    "/auto": (session, trimmed) => this.executeAuto(session, trimmed),
+    "/agent": (session, trimmed) => this.executeAgent(session, trimmed),
+    "/model": (session, trimmed) => this.executeModel(session, trimmed),
+    "/loop": (session, trimmed) => this.executeLoop(session, trimmed),
+    "/cmd": async (session, trimmed, m) => {
+      const parsed = parseCmd(trimmed);
+      if (parsed === null) {
+        await this.replySafe(session.root_id, directUnknownCommandText());
+        return;
+      }
+      await this.executeCmd(session, parsed, m.message_id);
+    },
+    "/compact": async (session, trimmed, m) => {
+      const parsed = parseCompact(trimmed);
+      if (parsed === null) {
+        await this.replySafe(session.root_id, directUnknownCommandText());
+        return;
+      }
+      if (parsed.kind === "invalid") {
+        await this.replySafe(session.root_id, parsed.reason);
+        return;
+      }
+      await this.executeCompact(session, parsed.delivery ?? "", m.message_id);
+    },
+  };
 
   constructor(deps: DirectManagerDeps) {
     this.deps = deps;
@@ -291,6 +394,11 @@ export class DirectSessionManager {
       }
       rt.queue = [];
       rt.collect = null;
+      if (rt.compactWatch) {
+        rt.compactWatch.stopped = true;
+        if (rt.compactWatch.timer) clearTimeout(rt.compactWatch.timer);
+        rt.compactWatch = null;
+      }
       if (rt.turnInFlight) {
         rt.stopRequested = true;
         rt.abort?.abort();
@@ -392,9 +500,12 @@ export class DirectSessionManager {
       };
     }
     if (name === "retry") {
-      const prompt = session.last_prompt;
-      if (!prompt) return { toast: { type: "error", content: "没有可重试的上一轮" } };
-      this.deferAction(() => this.enqueueRetry(session.root_id, prompt, currentTurn));
+      const fresh = this.deps.store.getDirectSession(rootId) ?? session;
+      const item = this.lastSubmissionOf(fresh);
+      if (!item) return { toast: { type: "error", content: "没有可重试的上一轮" } };
+      this.deferAction(() =>
+        Promise.resolve(this.enqueueSubmission(session.root_id, item, currentTurn)),
+      );
       return { toast: { type: "success", content: "已重试上一轮" } };
     }
     if (session.status === "done" || session.status === "expired") {
@@ -735,16 +846,7 @@ export class DirectSessionManager {
         "**富输入**：直接发图片/文件 → 下载到工作区并把路径交给 agent",
         "",
         "**命令**",
-        "`/collect` → 收集多条消息；`/send` 提交为一轮；`/cancel` 丢弃",
-        "`/auto [on|once|off|reset]` → 本会话权限姿态（下一轮生效）",
-        "`/loop on [N]` → 为下一条任务开启自动续跑；`/loop start` 立即继续；`/loop off` 关闭",
-        "`/loop prompt <文本>` → 设置续跑提示词（`reset` 恢复默认）",
-        "`/name <文本>` → 会话改名（卡片头部与 TUI）",
-        "`/agent <name>` · `/model <name>` → 切换 agent/model（`reset` 恢复）",
-        "`/new` → 清空上下文开启新会话",
-        "`/status` → 查看会话状态",
-        "`/stop` → 中断当前任务（含清空排队）",
-        "`/done` → 结束会话",
+        ...directCommandHelpLines(),
         "",
         "新建会话 → 在群里发 `/chat <项目|路径> <消息>`",
       ],
@@ -948,15 +1050,23 @@ export class DirectSessionManager {
     return true;
   }
 
-  private async enqueueRetry(rootId: string, prompt: string, fromTurn: number): Promise<void> {
+  private enqueueSubmission(rootId: string, item: QueuedTurn, fromTurn?: number): void {
     const rt = this.runtimeFor(rootId);
     this.resumeAutoContinueForUserTurn(rt);
     if (rt.turnInFlight) {
-      rt.queue.push(prompt);
+      rt.queue.push(item);
+      if (this.cardsLive(rt)) {
+        this.flushTurnCardSafe(rootId);
+      } else {
+        const allPrompts = rt.queue.every((q) => q.kind === "prompt");
+        const mergeNote =
+          rt.queue.length >= 2 && allPrompts ? translate("（多条排队消息将合并为一轮执行）") : "";
+        void this.replySafe(rootId, `⏳ 已排队，当前任务完成后自动继续。${mergeNote}`);
+      }
       return;
     }
-    void this.runTurnLoop(rootId, prompt, fromTurn).catch((e) =>
-      this.deps.logger.error("direct retry turn failed", {
+    void this.runTurnLoop(rootId, item, fromTurn).catch((e) =>
+      this.deps.logger.error("direct turn loop failed", {
         root_id: rootId,
         error: toTaskingError(e).message,
       }),
@@ -1065,63 +1175,15 @@ export class DirectSessionManager {
       return true;
     }
     const trimmed = m.text.trim();
-    if (trimmed === "/done") {
-      await this.executeDone(session);
-      return true;
-    }
-    if (trimmed === "/stop") {
-      await this.executeStop(session);
-      return true;
-    }
-    if (trimmed === "/help" || trimmed === "/?") {
-      await this.replyInfoCard(session, this.helpCard(), renderChatHelp("thread"));
-      return true;
-    }
-    if (trimmed === "/collect") {
-      await this.executeCollect(session);
-      return true;
-    }
-    if (trimmed === "/send") {
-      await this.executeSend(session);
-      return true;
-    }
-    if (trimmed === "/cancel") {
-      await this.executeCancel(session);
-      return true;
-    }
-    if (trimmed === "/name" || trimmed.startsWith("/name ")) {
-      await this.executeName(session, trimmed);
-      return true;
-    }
-    if (trimmed === "/status") {
-      await this.replyStatus(session);
-      return true;
-    }
-    if (trimmed === "/new") {
-      await this.executeNew(session);
-      return true;
-    }
-    if (trimmed === "/auto" || trimmed.startsWith("/auto ")) {
-      await this.executeAuto(session, trimmed);
-      return true;
-    }
-    if (trimmed === "/agent" || trimmed.startsWith("/agent ")) {
-      await this.executeAgent(session, trimmed);
-      return true;
-    }
-    if (trimmed === "/model" || trimmed.startsWith("/model ")) {
-      await this.executeModel(session, trimmed);
-      return true;
-    }
-    if (trimmed === "/loop" || trimmed.startsWith("/loop ")) {
-      await this.executeLoop(session, trimmed);
-      return true;
-    }
-    if (trimmed.startsWith("/")) {
-      await this.replySafe(
-        m.root_id,
-        "未知命令。直连会话支持：直接回复续聊、/collect、/send、/cancel、/auto、/agent、/model、/loop、/new、/name、/status、/stop、/done、/help",
-      );
+    const slash = parseSlashCommand(trimmed);
+    if (slash !== null) {
+      if (isDirectReservedCommand(slash.token)) {
+        const handler = this.directCommandHandlers[slash.token];
+        await handler(session, trimmed, m);
+        return true;
+      }
+      if (!(await this.requireExistingSession(session))) return true;
+      this.enqueueCommand(session.root_id, slash.name, slash.args);
       return true;
     }
     const attachments = m.attachments ?? [];
@@ -1292,6 +1354,7 @@ export class DirectSessionManager {
 
   private async cleanupSession(session: DirectSession): Promise<void> {
     this.clearCollect(session.root_id);
+    this.stopCompactionWatch(session.root_id);
     this.runtime.delete(session.root_id);
     rmSync(join(this.deps.config().workspace.root, "direct-inbox", session.root_id), {
       recursive: true,
@@ -1446,6 +1509,7 @@ export class DirectSessionManager {
         lastCardError: null,
         autoContinue: null,
         autoContinueBudget: null,
+        compactWatch: null,
       };
       this.runtime.set(rootId, rt);
     }
@@ -1458,24 +1522,11 @@ export class DirectSessionManager {
   }
 
   private enqueueTurn(rootId: string, message: string): void {
-    const rt = this.runtimeFor(rootId);
-    this.resumeAutoContinueForUserTurn(rt);
-    if (rt.turnInFlight) {
-      rt.queue.push(message);
-      if (this.cardsLive(rt)) {
-        this.flushTurnCardSafe(rootId);
-      } else {
-        const mergeNote = rt.queue.length >= 2 ? translate("（多条排队消息将合并为一轮执行）") : "";
-        void this.replySafe(rootId, `⏳ 已排队，当前任务完成后自动继续。${mergeNote}`);
-      }
-      return;
-    }
-    void this.runTurnLoop(rootId, message).catch((e) =>
-      this.deps.logger.error("direct turn loop failed", {
-        root_id: rootId,
-        error: toTaskingError(e).message,
-      }),
-    );
+    this.enqueueSubmission(rootId, { kind: "prompt", text: message });
+  }
+
+  private enqueueCommand(rootId: string, name: string, text: string): void {
+    this.enqueueSubmission(rootId, { kind: "command", name, text });
   }
 
   private autoBudget(rt: SessionRuntime): number {
@@ -1576,7 +1627,7 @@ export class DirectSessionManager {
 
   private async runTurnLoop(
     rootId: string,
-    firstMessage: string,
+    firstItem: QueuedTurn,
     retryFromTurn?: number,
     startAuto = false,
   ): Promise<void> {
@@ -1584,7 +1635,7 @@ export class DirectSessionManager {
     rt.turnInFlight = true;
     rt.stopRequested = false;
     try {
-      let prompt = firstMessage;
+      let item = firstItem;
       let retriedFrom = retryFromTurn;
       let auto = startAuto;
       for (;;) {
@@ -1611,7 +1662,12 @@ export class DirectSessionManager {
         const max = this.deps.config().feishu.direct.max_concurrent;
         const busy =
           this.activeTurns >= max || this.dirActiveFor(session.path) >= this.dirConcurrencyLimit();
-        await this.startTurnCard(session, rt, busy, retriedFrom, autoMeta);
+        const deferredCard = item.kind === "command";
+        if (deferredCard) {
+          await this.initTurnCard(session, rt, busy, retriedFrom, autoMeta);
+        } else {
+          await this.startTurnCard(session, rt, busy, retriedFrom, autoMeta);
+        }
         if (busy && !this.cardsLive(rt)) {
           await this.replySafe(
             rootId,
@@ -1624,7 +1680,7 @@ export class DirectSessionManager {
           await this.acquireSlot();
           try {
             if (this.halted || rt.stopRequested) break;
-            outcome = await this.executeTurn(session, prompt, rt, auto);
+            outcome = await this.executeTurn(session, item, rt, auto, deferredCard);
           } finally {
             this.releaseSlot();
           }
@@ -1641,12 +1697,14 @@ export class DirectSessionManager {
         }
 
         if (rt.queue.length > 0) {
-          if (rt.autoContinue) rt.autoContinue = resetAutoContinueRuns(rt.autoContinue);
-          prompt = rt.queue.join("\n---\n");
-          rt.queue = [];
-          retriedFrom = undefined;
-          auto = false;
-          continue;
+          const next = takeNextQueued(rt.queue);
+          if (next) {
+            if (rt.autoContinue) rt.autoContinue = resetAutoContinueRuns(rt.autoContinue);
+            item = next;
+            retriedFrom = undefined;
+            auto = false;
+            continue;
+          }
         }
 
         if (!auto) {
@@ -1657,7 +1715,7 @@ export class DirectSessionManager {
                 outcome.status === "timed_out" && !outcome.error?.includes("permission_timeout");
               if (timeout && rt.autoContinue.used < this.autoBudget(rt)) {
                 rt.autoContinue = resetAutoContinueRuns(rt.autoContinue);
-                prompt = this.effectiveLoopPrompt(fresh);
+                item = { kind: "prompt", text: this.effectiveLoopPrompt(fresh) };
                 retriedFrom = undefined;
                 auto = true;
                 continue;
@@ -1687,7 +1745,7 @@ export class DirectSessionManager {
             rt.autoContinue = null;
             break;
           }
-          prompt = this.effectiveLoopPrompt(fresh);
+          item = { kind: "prompt", text: this.effectiveLoopPrompt(fresh) };
           retriedFrom = undefined;
           auto = true;
           continue;
@@ -1720,7 +1778,7 @@ export class DirectSessionManager {
             decision.action === "continue" || decision.action === "retry" ? null : decision.reason,
         });
         if (decision.action === "continue" || decision.action === "retry") {
-          prompt = this.effectiveLoopPrompt(fresh);
+          item = { kind: "prompt", text: this.effectiveLoopPrompt(fresh) };
           retriedFrom = undefined;
           auto = true;
           continue;
@@ -1738,7 +1796,9 @@ export class DirectSessionManager {
       const pending = rt.queue;
       rt.queue = [];
       if (pending.length > 0 && !this.halted) {
-        this.enqueueTurn(rootId, pending.join("\n---\n"));
+        rt.queue = pending;
+        const next = takeNextQueued(rt.queue);
+        if (next) this.enqueueSubmission(rootId, next);
       }
     }
   }
@@ -1747,7 +1807,7 @@ export class DirectSessionManager {
     return rt.cardsAvailable && rt.cardId !== null && rt.turn !== null;
   }
 
-  private async startTurnCard(
+  private async initTurnCard(
     session: DirectSession,
     rt: SessionRuntime,
     busy: boolean,
@@ -1782,6 +1842,7 @@ export class DirectSessionManager {
     if (retryFromTurn !== undefined) state.retryFromTurn = retryFromTurn;
     if (autoMeta !== undefined) state.autoContinue = autoMeta;
     rt.turn = state;
+    rt.cardId = null;
     rt.turnUsedOnce = false;
     rt.turnStartedAt = 0;
     rt.flushedTools = 0;
@@ -1791,6 +1852,10 @@ export class DirectSessionManager {
     rt.fullDetail = [];
     rt.fullDetailBytes = 0;
     rt.fullDetailDropped = 0;
+  }
+
+  private async postTurnCard(session: DirectSession, rt: SessionRuntime): Promise<void> {
+    if (!rt.turn) return;
     const detailed = this.deps.config().feishu.direct.verbosity === "detailed";
     const replyCard = this.deps.feishu.replyCardInThread;
     rt.cardsAvailable = true;
@@ -1800,7 +1865,11 @@ export class DirectSessionManager {
       return;
     }
     try {
-      const created = await replyCard.call(this.deps.feishu, session.root_id, buildTurnCard(state));
+      const created = await replyCard.call(
+        this.deps.feishu,
+        session.root_id,
+        buildTurnCard(rt.turn),
+      );
       rt.cardId = created.message_id;
       this.deps.store.updateDirectSession(session.root_id, { card_message_id: created.message_id });
       if (created.thread_id) {
@@ -1814,6 +1883,17 @@ export class DirectSessionManager {
         error: toTaskingError(e).message,
       });
     }
+  }
+
+  private async startTurnCard(
+    session: DirectSession,
+    rt: SessionRuntime,
+    busy: boolean,
+    retryFromTurn: number | undefined,
+    autoMeta?: AutoTurnMarker,
+  ): Promise<void> {
+    await this.initTurnCard(session, rt, busy, retryFromTurn, autoMeta);
+    await this.postTurnCard(session, rt);
   }
 
   private async sealTurnCard(rt: SessionRuntime): Promise<void> {
@@ -2326,10 +2406,12 @@ export class DirectSessionManager {
 
   private async executeTurn(
     session: DirectSession,
-    prompt: string,
+    submission: QueuedTurn,
     rt: SessionRuntime,
     auto = false,
+    deferredCard = false,
   ): Promise<AutoTurnMetrics> {
+    const prompt = submission.kind === "prompt" ? submission.text : "";
     const config = this.deps.config();
     const sessionId = session.session_id;
     const isFirstTurn = sessionId === null;
@@ -2353,14 +2435,29 @@ export class DirectSessionManager {
       tasking_version: readTaskingVersion(),
       command: describeApiCommand({
         command: config.opencode.command,
-        operation: "session.prompt",
+        operation: submission.kind === "command" ? "session.command" : "session.prompt",
         serverUrl: config.opencode.server_url,
       }),
-      message: truncate(prompt, 60),
+      submission_kind: submission.kind,
+      command_name: submission.kind === "command" ? submission.name : undefined,
+      message:
+        submission.kind === "command"
+          ? truncate(`/${submission.name} ${submission.text}`.trim(), 60)
+          : truncate(prompt, 60),
     });
     this.deps.store.updateDirectSession(session.root_id, { status: "running" });
     if (!auto) {
-      this.deps.store.updateDirectSession(session.root_id, { last_prompt: prompt });
+      if (submission.kind === "command") {
+        this.deps.store.updateDirectSession(session.root_id, {
+          last_command: { name: submission.name, text: submission.text },
+          last_prompt: null,
+        });
+      } else {
+        this.deps.store.updateDirectSession(session.root_id, {
+          last_prompt: submission.text,
+          last_command: null,
+        });
+      }
     }
     rt.stopRequested = false;
 
@@ -2458,6 +2555,16 @@ export class DirectSessionManager {
         serverUrl: config.opencode.server_url,
         directory: session.path,
         prompt,
+        ...(submission.kind === "command"
+          ? { commandRequest: { name: submission.name, text: submission.text } }
+          : {}),
+        ...(deferredCard
+          ? {
+              onSubmitted: async () => {
+                await this.postTurnCard(session, rt);
+              },
+            }
+          : {}),
         sessionId,
         autoApprove,
         postureOpen: rt.postureOpen,
@@ -2499,8 +2606,17 @@ export class DirectSessionManager {
     } catch (e) {
       const message = toTaskingError(e).message;
       rt.abort = null;
-      rt.queue = [];
       this.deps.store.markDirectSessionStatus(session.root_id, "idle");
+      if (submission.kind === "command") {
+        this.deps.logger.error("direct command submit failed", {
+          root_id: session.root_id,
+          command: submission.name,
+          error: message,
+        });
+        await this.replySafe(session.root_id, commandSubmitFailureText(submission.name, e));
+        return buildOutcome("failed", message);
+      }
+      rt.queue = [];
       this.deps.logger.error("direct turn spawn failed", {
         root_id: session.root_id,
         error: message,
@@ -2529,6 +2645,10 @@ export class DirectSessionManager {
     }
     if (isFirstTurn || result.modelSwitched !== false) {
       rt.appliedModel = effectiveModel;
+    }
+    if (submission.kind === "command") {
+      if (result.agent !== undefined) rt.appliedAgent = result.agent;
+      if (result.model !== undefined) rt.appliedModel = formatResolvedModel(result.model);
     }
     const resolvedModelKey = result.model ? formatResolvedModel(result.model) : null;
     if (resolvedModelKey !== null) {
@@ -2822,9 +2942,287 @@ export class DirectSessionManager {
     await this.replySafe(session.root_id, `已将会话名改为「${trimmed}」。`);
   }
 
+  private lastSubmissionOf(session: DirectSession): QueuedTurn | null {
+    const command: DirectLastCommand | null = session.last_command;
+    if (command !== null) return { kind: "command", name: command.name, text: command.text };
+    if (session.last_prompt !== null) return { kind: "prompt", text: session.last_prompt };
+    return null;
+  }
+
+  private apiBase(): SessionOpBase {
+    const config = this.deps.config();
+    return {
+      command: config.opencode.command,
+      serverUrl: config.opencode.server_url,
+    };
+  }
+
+  private execFn(): ApiExecFn {
+    return this.deps.apiExec ?? defaultApiExec();
+  }
+
+  private async requireExistingSession(session: DirectSession): Promise<boolean> {
+    if (session.session_id !== null) return true;
+    await this.replySafe(
+      session.root_id,
+      "⚠️ 当前还没有 opencode 会话，请先发送一条消息创建会话后再使用命令。",
+    );
+    return false;
+  }
+
+  private async executeCmd(
+    session: DirectSession,
+    parsed: ParsedCmd,
+    messageId: string,
+  ): Promise<void> {
+    if (parsed.kind === "list") {
+      await this.replyCmdList(session);
+      return;
+    }
+    if (parsed.name === "compact") {
+      await this.executeCompact(session, parsed.args, messageId);
+      return;
+    }
+    if (!(await this.requireExistingSession(session))) return;
+    this.enqueueCommand(session.root_id, parsed.name, parsed.args);
+  }
+
+  private async replyCmdList(session: DirectSession): Promise<void> {
+    let commands: Array<{ name: string; description?: string }>;
+    try {
+      commands = await listCommands(this.execFn(), this.apiBase(), session.path);
+      if (commands.length === 0) {
+        this.deps.logger.warn("direct command list empty; retrying once", {
+          root_id: session.root_id,
+          dir: session.path,
+        });
+        await new Promise<void>((resolve) => setTimeout(resolve, 200));
+        commands = await listCommands(this.execFn(), this.apiBase(), session.path);
+      }
+    } catch (e) {
+      const info = apiFailureInfo(e);
+      const detail = info?.apiMessage ?? toTaskingError(e).message;
+      this.deps.logger.warn("direct command list failed", {
+        root_id: session.root_id,
+        error: detail,
+      });
+      await this.replySafe(session.root_id, `⚠️ 无法获取 opencode 命令列表：${detail}`);
+      return;
+    }
+    const lines = [`目录：\`${session.path}\``, ""];
+    if (commands.length === 0) {
+      lines.push("当前目录未发现 opencode 命令");
+    } else {
+      for (const command of commands) {
+        lines.push(
+          command.description !== undefined && command.description !== ""
+            ? `- \`${command.name}\` — ${command.description}`
+            : `- \`${command.name}\``,
+        );
+      }
+    }
+    lines.push(
+      "- 🧹 `compact` — 压缩当前会话上下文（/compact）",
+      "\n用法：直接发 `/<name> [参数]`；与 tasking 命令重名时用 `/cmd <name> [参数]`",
+    );
+    await this.replyInfoCard(
+      session,
+      buildInfoCard({ title: "🧩 opencode 命令", lines }),
+      lines.join("\n"),
+    );
+  }
+
+  private stopCompactionWatch(rootId: string): void {
+    const rt = this.runtime.get(rootId);
+    if (!rt?.compactWatch) return;
+    rt.compactWatch.stopped = true;
+    if (rt.compactWatch.timer) clearTimeout(rt.compactWatch.timer);
+    rt.compactWatch = null;
+  }
+
+  private async executeCompact(
+    session: DirectSession,
+    rawArgs: string,
+    messageId: string,
+  ): Promise<void> {
+    const arg = rawArgs.trim();
+    if (arg !== "" && arg !== "steer" && arg !== "queue") {
+      await this.replySafe(session.root_id, "用法：/compact [steer|queue]");
+      return;
+    }
+    if (!(await this.requireExistingSession(session))) return;
+    const sessionId = session.session_id;
+    if (sessionId === null) return;
+    const rt = this.runtimeFor(session.root_id);
+    if (rt.compactWatch !== null) {
+      await this.replySafe(session.root_id, "⏳ 已有压缩在进行中，完成后会通知。");
+      return;
+    }
+    const delivery: "steer" | "queue" =
+      arg === "steer" || arg === "queue" ? arg : rt.turnInFlight ? "queue" : "steer";
+    const requestId = compactRequestId(messageId);
+    const requestedAt = Date.now();
+    const ctx = `，当前上下文 ≈${formatTokens(rt.contextTokens)}`;
+    if (delivery === "queue" && rt.turnInFlight) {
+      await this.replySafe(
+        session.root_id,
+        `⏳ 当前有回合在运行，已请求本轮结束后压缩${ctx}。想立即压缩：/compact steer`,
+      );
+    } else {
+      await this.replySafe(session.root_id, `🧹 已请求压缩${ctx}。完成后会通知并展示摘要。`);
+    }
+    try {
+      await compactSession(this.execFn(), this.apiBase(), sessionId, { id: requestId, delivery });
+    } catch (e) {
+      const info = apiFailureInfo(e);
+      if (info?.status === 409 || info?.tag === "ConflictError") {
+        this.startCompactionWatch(session, rt, requestId, requestedAt);
+        return;
+      }
+      if (info?.tag === "SessionNotFoundError") {
+        await this.replySafe(
+          session.root_id,
+          "⚠️ opencode 会话不存在，可能已被清理。发送 /new 可开启新会话。",
+        );
+        return;
+      }
+      const detail = info?.apiMessage ?? toTaskingError(e).message;
+      this.deps.logger.warn("direct compact request failed", {
+        root_id: session.root_id,
+        error: detail,
+      });
+      await this.replySafe(session.root_id, `⚠️ 压缩请求失败：${detail}`);
+      return;
+    }
+    this.startCompactionWatch(session, rt, requestId, requestedAt);
+  }
+
+  private startCompactionWatch(
+    session: DirectSession,
+    rt: SessionRuntime,
+    requestId: string,
+    startedAt: number,
+  ): void {
+    const watch: CompactionWatch = {
+      requestId,
+      sessionId: session.session_id ?? "",
+      startedAt,
+      timer: null,
+      stopped: false,
+    };
+    rt.compactWatch = watch;
+    this.scheduleCompactionPoll(session.root_id, watch);
+  }
+
+  private scheduleCompactionPoll(rootId: string, watch: CompactionWatch): void {
+    if (watch.stopped) return;
+    const delay = Math.max(1, this.deps.config().opencode.poll_interval_ms);
+    watch.timer = setTimeout(() => {
+      watch.timer = null;
+      void this.pollCompaction(rootId, watch).catch((e) =>
+        this.deps.logger.debug("direct compaction poll failed", {
+          root_id: rootId,
+          error: toTaskingError(e).message,
+        }),
+      );
+    }, delay);
+    watch.timer.unref?.();
+  }
+
+  private findCompactionMessage(
+    messages: SessionMessage[],
+    watch: CompactionWatch,
+  ): SessionMessage | null {
+    let fallback: SessionMessage | null = null;
+    let bestCreated = Number.NEGATIVE_INFINITY;
+    for (const message of messages) {
+      if (message.type !== "compaction") continue;
+      if (message.id === watch.requestId) return message;
+      if (typeof message.inputID === "string" && message.inputID === watch.requestId) {
+        return message;
+      }
+      const created = (message.time as { created?: unknown } | undefined)?.created;
+      if (
+        message.reason === "manual" &&
+        typeof created === "number" &&
+        created >= watch.startedAt - 1000 &&
+        created >= bestCreated
+      ) {
+        fallback = message;
+        bestCreated = created;
+      }
+    }
+    return fallback;
+  }
+
+  private accountCompactionUsage(
+    rootId: string,
+    rt: SessionRuntime,
+    message: SessionMessage,
+  ): void {
+    const diff = diffMessagesToEvents([message], rt.seenMessages);
+    const usage = diff.usage;
+    if (usage.input_tokens === 0 && usage.output_tokens === 0 && usage.total_tokens === 0) return;
+    this.aggregate.inputTokens += usage.input_tokens;
+    this.aggregate.outputTokens += usage.output_tokens;
+    this.aggregate.totalTokens += usage.total_tokens;
+    this.deps.store.addDirectSessionUsage(rootId, usage, 0);
+  }
+
+  private async pollCompaction(rootId: string, watch: CompactionWatch): Promise<void> {
+    const rt = this.runtime.get(rootId);
+    if (!rt || rt.compactWatch !== watch || watch.stopped) return;
+    const config = this.deps.config();
+    if (Date.now() - watch.startedAt >= config.opencode.turn_timeout_ms) {
+      this.stopCompactionWatch(rootId);
+      await this.replySafe(rootId, "⚠️ 尚未收到压缩结果，可稍后查看 /status 或下一轮卡片。");
+      return;
+    }
+    let messages: SessionMessage[];
+    try {
+      messages = await listSessionMessages(this.execFn(), this.apiBase(), watch.sessionId);
+    } catch {
+      this.scheduleCompactionPoll(rootId, watch);
+      return;
+    }
+    if (!rt || rt.compactWatch !== watch || watch.stopped) return;
+    const compaction = this.findCompactionMessage(messages, watch);
+    if (compaction === null) {
+      this.scheduleCompactionPoll(rootId, watch);
+      return;
+    }
+    this.accountCompactionUsage(rootId, rt, compaction);
+    if (compaction.status === "completed") {
+      this.stopCompactionWatch(rootId);
+      const summary = typeof compaction.summary === "string" ? compaction.summary : "";
+      const session = this.deps.store.getDirectSession(rootId);
+      if (!session) return;
+      await this.replyInfoCard(
+        session,
+        buildCompactionSummaryCard(summary),
+        `🧹 压缩完成\n\n${truncate(summary, 2000)}`,
+      );
+      return;
+    }
+    if (compaction.status === "failed") {
+      this.stopCompactionWatch(rootId);
+      const error = compaction.error as Record<string, unknown> | undefined;
+      const reason =
+        typeof error?.message === "string" && error.message !== "" ? error.message : "未知错误";
+      await this.replySafe(rootId, `🧹 压缩失败：${reason}`);
+      return;
+    }
+    this.scheduleCompactionPoll(rootId, watch);
+  }
+
   private async executeNew(session: DirectSession): Promise<void> {
-    this.runtimeFor(session.root_id).autoContinue = null;
-    this.deps.store.updateDirectSession(session.root_id, { session_id: null, last_prompt: null });
+    const rt = this.runtimeFor(session.root_id);
+    rt.autoContinue = null;
+    this.deps.store.updateDirectSession(session.root_id, {
+      session_id: null,
+      last_prompt: null,
+      last_command: null,
+    });
     await this.cleanupSession(session);
     await this.replySafe(
       session.root_id,
@@ -2981,7 +3379,7 @@ export class DirectSessionManager {
       }
       void this.runTurnLoop(
         session.root_id,
-        this.effectiveLoopPrompt(session),
+        { kind: "prompt", text: this.effectiveLoopPrompt(session) },
         undefined,
         true,
       ).catch((e) =>
@@ -3422,17 +3820,7 @@ function renderChatHelp(scope: "intake" | "thread"): string {
     "直连会话用法:",
     "直接回复本话题 → 继续与 agent 对话（排队串行执行）",
     "直接发图片/文件 → 下载到工作区并把路径交给 agent",
-    "/collect → 进入多消息收集模式（发完用 /send 提交为一轮，/cancel 丢弃）",
-    "/auto [on|once|off] → 查看/切换本会话权限姿态（下一轮生效）",
-    "/loop on [N] → 为下一条任务开启自动续跑；/loop start 立即继续；/loop off 关闭",
-    "/loop prompt <文本> → 设置续跑提示词（/loop prompt reset 恢复默认）",
-    "/name <文本> → 给本会话改名（卡片头部与 TUI 显示）",
-    "/agent <name> → 切换本会话 agent（/agent reset 恢复）",
-    "/model <name> → 切换本会话 model（/model reset 恢复）",
-    "/new → 清空上下文开启新会话",
-    "/status → 查看会话状态",
-    "/stop → 中断当前任务（含清空排队消息）",
-    "/done → 结束会话",
+    ...directCommandHelpLines(),
     "新建其他会话 → 在群里 /chat <项目|路径> <消息>",
   ].join("\n");
 }

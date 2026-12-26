@@ -11,12 +11,22 @@ import { ConfigManager } from "../src/config/manager.js";
 import { resolveConfig } from "../src/config/resolver.js";
 import type { DirectTurnOutcome } from "../src/direct/driver.js";
 import { type DirectFeishuPort, DirectSessionManager } from "../src/direct/manager.js";
+import { ApiError, type ApiExecFn } from "../src/driver/api-client.js";
 import type { TurnDriverEvent } from "../src/driver/turn-driver.js";
 import type { ActivityEvent } from "../src/observability/activity-store.js";
 import { TaskingError } from "../src/shared/errors.js";
 import { translateCard } from "../src/translate/card.js";
 import { setLocale, translate } from "../src/translate/locale.js";
-import { modelRef } from "./helpers/opencode-fixtures.js";
+import {
+  commandListResponse,
+  commandNotFoundOutput,
+  compactionCompletedMessage,
+  compactionFailedMessage,
+  conflictErrorOutput,
+  messageListResponse,
+  modelRef,
+  sessionCompactResponse,
+} from "./helpers/opencode-fixtures.js";
 
 let workdir: string;
 let dbPath: string;
@@ -1108,7 +1118,7 @@ describe("DirectSessionManager coverage gaps (review TAS-41)", () => {
     expect(feishu.sent("om_si").some((t) => t.includes("没有运行中的任务"))).toBe(true);
   });
 
-  it("in-thread /help and unknown slash commands get chat-scoped replies", async () => {
+  it("in-thread /help gets a chat-scoped reply and non-tasking slash commands pass through to opencode", async () => {
     const { feishu, runner, mgr } = setup();
     await mgr.handleIntakeMessage(msg({ message_id: "om_h1", text: "/chat tasking 开始" }));
     await runner.waitForCall(1);
@@ -1121,8 +1131,10 @@ describe("DirectSessionManager coverage gaps (review TAS-41)", () => {
       msg({ message_id: "om_h3", root_id: "om_h1", text: "/state", create_time: "1700000041" }),
     );
     expect(feishu.cardTexts("om_h1").some((t) => t.includes("直连会话帮助"))).toBe(true);
-    expect(feishu.sent("om_h1").some((t) => t.includes("未知命令"))).toBe(true);
-    expect(runner.calls).toHaveLength(1);
+    await runner.waitForCall(2);
+    expect(runner.calls[1]?.request.commandRequest).toEqual({ name: "state", text: "" });
+    runner.finish(1, [textEvent("ok")]);
+    await mgr.whenIdle();
   });
 
   it("expired sessions get a one-time expiry hint", async () => {
@@ -5554,5 +5566,957 @@ describe("DirectSessionManager auto-continue primary flow and lifecycle guards",
     await mgr.whenIdle();
 
     expect(runner.calls).toHaveLength(2);
+  });
+});
+
+describe("DirectSessionManager opencode commands", () => {
+  function cmdConfig(
+    overrides: {
+      direct?: Partial<DirectConfig>;
+      opencode?: Record<string, unknown>;
+    } = {},
+  ): EffectiveConfig {
+    return resolveConfig(
+      {
+        workspace: { root: workdir },
+        ...(overrides.opencode ? { opencode: overrides.opencode } : {}),
+        feishu: {
+          enabled: true,
+          direct: {
+            projects: { tasking: workdir },
+            verbosity: "detailed",
+            ...overrides.direct,
+          },
+        },
+      },
+      "/tmp",
+      "p",
+    );
+  }
+
+  function seedSession(
+    rootId: string,
+    sessionId: string | null = "ses_cmd",
+    status: "idle" | "running" | "done" | "expired" = "idle",
+  ): void {
+    store.upsertDirectSession({
+      root_id: rootId,
+      chat_id: "oc_chat",
+      project: null,
+      name: "cmd",
+      path: projectPath(),
+      session_id: sessionId,
+      status,
+    });
+  }
+
+  async function waitFor(cond: () => boolean, timeoutMs = 1000): Promise<void> {
+    const start = Date.now();
+    while (!cond()) {
+      if (Date.now() - start > timeoutMs) throw new Error("waitFor timeout");
+      await new Promise((r) => setTimeout(r, 2));
+    }
+  }
+
+  it("/cmd lists command.list verbatim with directory and compact, without needing a session", async () => {
+    const feishu = new FakeFeishu();
+    const apiCalls: string[][] = [];
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig(),
+      logger: fakeLogger(),
+      turnDriver: new FakeRunner().spawn,
+      apiExec: async (args) => {
+        apiCalls.push(args);
+        return { exitCode: 0, stdout: commandListResponse(), stderr: "", timedOut: false };
+      },
+    });
+    seedSession("om_clist", null);
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_clist_1",
+        root_id: "om_clist",
+        text: "/cmd",
+        create_time: "1700000001",
+      }),
+    );
+    expect(apiCalls.some((a) => a.includes("command.list"))).toBe(true);
+    expect(apiCalls.some((a) => a.includes(`location[directory]=${projectPath()}`))).toBe(true);
+    const cardEntry = feishu.cards.find((c) => c.rootId === "om_clist");
+    const card = JSON.stringify(cardEntry?.card);
+    expect(card).toContain(projectPath());
+    expect(card).toContain("review");
+    expect(card).toContain("vscode-context");
+    const content =
+      (cardEntry?.card as { body?: { elements?: Array<{ content?: string }> } }).body?.elements?.[0]
+        ?.content ?? "";
+    expect(content).toContain("- 🧹 `compact` —");
+    expect(content).toContain("\n\n用法：");
+  });
+
+  it("/cmd reports list failures as text and still shows a card for an empty list", async () => {
+    const feishu = new FakeFeishu();
+    const failing = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig(),
+      logger: fakeLogger(),
+      turnDriver: new FakeRunner().spawn,
+      apiExec: async () => ({
+        exitCode: 1,
+        stdout: commandNotFoundOutput({
+          _tag: "LocationNotFoundError",
+          message: "no location",
+        }),
+        stderr: "HTTP 404 Not Found",
+        timedOut: false,
+      }),
+    });
+    seedSession("om_cfail", "ses_f");
+    await failing.handleThreadMessage(
+      msg({
+        message_id: "om_cfail_1",
+        root_id: "om_cfail",
+        text: "/cmd",
+        create_time: "1700000001",
+      }),
+    );
+    expect(feishu.sent("om_cfail").some((t) => t.includes("无法获取 opencode 命令列表"))).toBe(
+      true,
+    );
+    expect(feishu.cards.filter((c) => c.rootId === "om_cfail")).toHaveLength(0);
+
+    const empty = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig(),
+      logger: fakeLogger(),
+      turnDriver: new FakeRunner().spawn,
+      apiExec: async () => ({
+        exitCode: 0,
+        stdout: commandListResponse([]),
+        stderr: "",
+        timedOut: false,
+      }),
+    });
+    seedSession("om_cempty", "ses_e");
+    await empty.handleThreadMessage(
+      msg({
+        message_id: "om_cempty_1",
+        root_id: "om_cempty",
+        text: "/cmd",
+        create_time: "1700000001",
+      }),
+    );
+    const card = feishu.cardTexts("om_cempty").join("\n");
+    expect(card).toContain("未发现 opencode 命令");
+    expect(card).toContain("compact");
+  });
+
+  it("runs a direct /<name> via session.command and passes raw args through", async () => {
+    const feishu = new FakeFeishu();
+    const runner = new FakeRunner();
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig({ direct: { verbosity: "summary" } }),
+      logger: fakeLogger(),
+      turnDriver: runner.spawn,
+    });
+    seedSession("om_exec", "ses_exec");
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_exec_1",
+        root_id: "om_exec",
+        text: '/review "src/a b.ts" HEAD~1',
+        create_time: "1700000001",
+      }),
+    );
+    await runner.waitForCall(1);
+    expect(runner.calls[0]?.request.commandRequest).toEqual({
+      name: "review",
+      text: '"src/a b.ts" HEAD~1',
+    });
+    runner.finish(0, [textEvent("ok")]);
+    await mgr.whenIdle();
+    expect(store.getDirectSession("om_exec")?.last_command).toEqual({
+      name: "review",
+      text: '"src/a b.ts" HEAD~1',
+    });
+  });
+
+  it("keeps tasking commands first while /cmd <name> bypasses collisions", async () => {
+    const feishu = new FakeFeishu();
+    const runner = new FakeRunner();
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig({ direct: { verbosity: "summary" } }),
+      logger: fakeLogger(),
+      turnDriver: runner.spawn,
+    });
+    seedSession("om_collide", "ses_col");
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_collide_1",
+        root_id: "om_collide",
+        text: "/agent plan",
+        create_time: "1700000001",
+      }),
+    );
+    expect(runner.calls).toHaveLength(0);
+    expect(store.getDirectSession("om_collide")?.agent_override).toBe("plan");
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_collide_2",
+        root_id: "om_collide",
+        text: "/cmd agent plan",
+        create_time: "1700000002",
+      }),
+    );
+    await runner.waitForCall(1);
+    expect(runner.calls[0]?.request.commandRequest).toEqual({ name: "agent", text: "plan" });
+    runner.finish(0, [textEvent("ok")]);
+    await mgr.whenIdle();
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_collide_3",
+        root_id: "om_collide",
+        text: "/cmd /team/review HEAD~1",
+        create_time: "1700000003",
+      }),
+    );
+    await runner.waitForCall(2);
+    expect(runner.calls[1]?.request.commandRequest).toEqual({
+      name: "team/review",
+      text: "HEAD~1",
+    });
+    runner.finish(1, [textEvent("ok")]);
+    await mgr.whenIdle();
+  });
+
+  it("replies with a friendly error and no turn card when command submission fails", async () => {
+    const feishu = new FakeFeishu();
+    const turned: Array<unknown> = [];
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig(),
+      logger: fakeLogger(),
+      turnDriver: async (request) => {
+        turned.push(request.commandRequest);
+        throw new ApiError("opencode_api_error", "404", {
+          tag: "CommandNotFoundError",
+          status: 404,
+          apiMessage: "Command not found: nope",
+        });
+      },
+    });
+    seedSession("om_404", "ses_404");
+    await mgr.handleThreadMessage(
+      msg({ message_id: "om_404_1", root_id: "om_404", text: "/nope", create_time: "1700000001" }),
+    );
+    await mgr.whenIdle();
+    expect(turned).toHaveLength(1);
+    expect(feishu.sent("om_404").some((t) => t.includes("未找到 opencode 命令 nope"))).toBe(true);
+    expect(feishu.cards.filter((c) => c.rootId === "om_404")).toHaveLength(0);
+
+    const mgr2 = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig(),
+      logger: fakeLogger(),
+      turnDriver: async () => {
+        throw new ApiError("opencode_api_error", "500", {
+          tag: "CommandExecutionError",
+          status: 500,
+          apiMessage: "shell block failed",
+        });
+      },
+    });
+    seedSession("om_500", "ses_500");
+    await mgr2.handleThreadMessage(
+      msg({
+        message_id: "om_500_1",
+        root_id: "om_500",
+        text: "/review",
+        create_time: "1700000001",
+      }),
+    );
+    await mgr2.whenIdle();
+    expect(
+      feishu.sent("om_500").some((t) => t.includes("命令 review 执行失败：shell block failed")),
+    ).toBe(true);
+    expect(feishu.cards.filter((c) => c.rootId === "om_500")).toHaveLength(0);
+  });
+
+  it("queues a command behind the running turn without merging it with text", async () => {
+    const feishu = new FakeFeishu();
+    const runner = new FakeRunner();
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig({ direct: { verbosity: "summary" } }),
+      logger: fakeLogger(),
+      turnDriver: runner.spawn,
+    });
+    seedSession("om_q", "ses_q");
+    await mgr.handleThreadMessage(
+      msg({ message_id: "om_q_1", root_id: "om_q", text: "先做这个", create_time: "1700000001" }),
+    );
+    await runner.waitForCall(1);
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_q_2",
+        root_id: "om_q",
+        text: "/review HEAD~1",
+        create_time: "1700000002",
+      }),
+    );
+    await mgr.handleThreadMessage(
+      msg({ message_id: "om_q_3", root_id: "om_q", text: "再做这个", create_time: "1700000003" }),
+    );
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.request.commandRequest).toBeUndefined();
+    runner.finish(0, [textEvent("第一轮完成")]);
+    await runner.waitForCall(2);
+    expect(runner.calls[1]?.request.commandRequest).toEqual({ name: "review", text: "HEAD~1" });
+    expect(runner.calls[1]?.request.prompt).toBe("");
+    runner.finish(1, [textEvent("命令完成")]);
+    await runner.waitForCall(3);
+    expect(runner.calls[2]?.request.commandRequest).toBeUndefined();
+    expect(runner.calls[2]?.request.prompt).toBe("再做这个");
+    runner.finish(2, [textEvent("第二轮完成")]);
+    await mgr.whenIdle();
+  });
+
+  it("rejects session-requiring commands when no opencode session exists yet", async () => {
+    const feishu = new FakeFeishu();
+    const runner = new FakeRunner();
+    const apiCalls: string[][] = [];
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig(),
+      logger: fakeLogger(),
+      turnDriver: runner.spawn,
+      apiExec: async (args) => {
+        apiCalls.push(args);
+        return { exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
+      },
+    });
+    seedSession("om_nos", null);
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_nos_1",
+        root_id: "om_nos",
+        text: "/review",
+        create_time: "1700000001",
+      }),
+    );
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_nos_2",
+        root_id: "om_nos",
+        text: "/compact",
+        create_time: "1700000002",
+      }),
+    );
+    expect(runner.calls).toHaveLength(0);
+    expect(apiCalls.some((a) => a.includes("session.compact"))).toBe(false);
+    expect(apiCalls.some((a) => a.includes("session.create"))).toBe(false);
+    expect(store.getDirectSession("om_nos")?.session_id).toBeNull();
+    const texts = feishu.sent("om_nos");
+    expect(texts.filter((t) => t.includes("还没有 opencode 会话"))).toHaveLength(2);
+  });
+
+  it("retry replays the last opencode command and /new clears it", async () => {
+    const feishu = new FakeFeishu();
+    const runner = new FakeRunner();
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig({ direct: { verbosity: "detailed" } }),
+      logger: fakeLogger(),
+      turnDriver: runner.spawn,
+    });
+    seedSession("om_retry", "ses_retry");
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_retry_1",
+        root_id: "om_retry",
+        text: "/review HEAD~1",
+        create_time: "1700000001",
+      }),
+    );
+    await runner.waitForCall(1);
+    runner.finish(0, [textEvent("早晚要失败")], 1);
+    await mgr.whenIdle();
+    const reply = await mgr.handleCardAction({
+      messageId: "om_retry_card",
+      chatId: "oc_chat",
+      operatorOpenId: "ou_op",
+      operatorName: "张三",
+      value: { action: "retry", root_id: "om_retry", turn: 1 },
+    });
+    expect(reply?.toast?.type).toBe("success");
+    await runner.waitForCall(2);
+    expect(runner.calls[1]?.request.commandRequest).toEqual({ name: "review", text: "HEAD~1" });
+    expect(runner.calls[1]?.request.prompt).toBe("");
+    runner.finish(1, [textEvent("重试成功")]);
+    await mgr.whenIdle();
+    expect(store.getDirectSession("om_retry")?.last_command).toEqual({
+      name: "review",
+      text: "HEAD~1",
+    });
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_retry_2",
+        root_id: "om_retry",
+        text: "/new",
+        create_time: "1700000002",
+      }),
+    );
+    expect(store.getDirectSession("om_retry")?.last_command).toBeNull();
+    expect(store.getDirectSession("om_retry")?.last_prompt).toBeNull();
+  });
+
+  it("resyncs applied agent/model after a command changes them", async () => {
+    const feishu = new FakeFeishu();
+    const runner = new FakeRunner();
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig({ direct: { verbosity: "summary" } }),
+      logger: fakeLogger(),
+      turnDriver: runner.spawn,
+    });
+    seedSession("om_resync", "ses_resync");
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_resync_1",
+        root_id: "om_resync",
+        text: "/review",
+        create_time: "1700000001",
+      }),
+    );
+    await runner.waitForCall(1);
+    runner.finish(0, [textEvent("ok")], 0, modelRef("other-model", "other-provider"), {
+      agent: "plan",
+      agentSwitched: false,
+      modelSwitched: false,
+    });
+    await mgr.whenIdle();
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_resync_2",
+        root_id: "om_resync",
+        text: "继续",
+        create_time: "1700000002",
+      }),
+    );
+    await runner.waitForCall(2);
+    expect(runner.calls[1]?.request.switchAgent).toBe(true);
+    expect(runner.calls[1]?.request.switchModel).toBe(true);
+    runner.finish(1, [textEvent("ok")]);
+    await mgr.whenIdle();
+  });
+
+  it("/compact sends session.compact, acks with ctx, blocks duplicate requests, and shows a collapsible summary", async () => {
+    const feishu = new FakeFeishu();
+    const runner = new FakeRunner();
+    let compactMessages: Array<Record<string, unknown>> = [];
+    const compactCalls: Array<{ args: string[]; body: Record<string, unknown> }> = [];
+    const apiExec: ApiExecFn = async (args) => {
+      const op = args[2] ?? "";
+      if (op === "session.message.list") {
+        return {
+          exitCode: 0,
+          stdout: messageListResponse(compactMessages),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (op === "session.compact") {
+        const body = JSON.parse(args[args.indexOf("--data") + 1] ?? "{}") as Record<
+          string,
+          unknown
+        >;
+        compactCalls.push({ args, body });
+        return {
+          exitCode: 0,
+          stdout: sessionCompactResponse({
+            id: String(body.id ?? "msg_x"),
+            delivery: body.delivery === "queue" ? "queue" : "steer",
+          }),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return { exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+    const cfg = cmdConfig({
+      direct: { verbosity: "summary" },
+      opencode: { poll_interval_ms: 2, turn_timeout_ms: 500 },
+    });
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cfg,
+      logger: fakeLogger(),
+      turnDriver: runner.spawn,
+      apiExec,
+    });
+    seedSession("om_comp", "ses_comp");
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_comp_1",
+        root_id: "om_comp",
+        text: "先跑一轮",
+        create_time: "1700000001",
+      }),
+    );
+    await runner.waitForCall(1);
+    runner.finish(0, [textEvent("ok")], 0, undefined, { contextTokens: 120_000 });
+    await mgr.whenIdle();
+    expect(store.getDirectSession("om_comp")?.total_tokens).toBe(120);
+
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_comp_2",
+        root_id: "om_comp",
+        text: "/compact",
+        create_time: "1700000002",
+      }),
+    );
+    expect(compactCalls).toHaveLength(1);
+    expect(compactCalls[0]?.args).toContain("sessionID=ses_comp");
+    expect(String(compactCalls[0]?.body.id)).toMatch(/^msg_/);
+    expect(compactCalls[0]?.body.delivery).toBe("steer");
+    const ack = feishu.sent("om_comp").join("\n");
+    expect(ack).toContain("已请求压缩");
+    expect(ack).toContain("当前上下文 ≈");
+
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_comp_3",
+        root_id: "om_comp",
+        text: "/compact",
+        create_time: "1700000003",
+      }),
+    );
+    expect(compactCalls).toHaveLength(1);
+    expect(feishu.sent("om_comp").some((t) => t.includes("已有压缩在进行中"))).toBe(true);
+
+    const requestId = String(compactCalls[0]?.body.id);
+    compactMessages = [
+      compactionCompletedMessage({
+        id: requestId,
+        time: { created: Date.now() },
+        summary: "## Objective\n保留关键目标",
+      }),
+    ];
+    await waitFor(() =>
+      feishu.cards.some(
+        (c) => c.rootId === "om_comp" && JSON.stringify(c.card).includes("压缩完成"),
+      ),
+    );
+    const card = JSON.stringify(
+      feishu.cards.find(
+        (c) => c.rootId === "om_comp" && JSON.stringify(c.card).includes("压缩完成"),
+      )?.card,
+    );
+    expect(card).toContain("collapsible_panel");
+    expect(card).toContain('"expanded":false');
+    expect(card).toContain("保留关键目标");
+    expect(card).not.toContain("→");
+    expect(store.getDirectSession("om_comp")?.total_tokens).toBe(120 + 13150);
+    mgr.stop();
+  });
+
+  it("/compact defaults to queue while a turn is running and supports explicit overrides", async () => {
+    const feishu = new FakeFeishu();
+    const runner = new FakeRunner();
+    const compactBodies: Array<Record<string, unknown>> = [];
+    const apiExec: ApiExecFn = async (args) => {
+      const op = args[2] ?? "";
+      if (op === "session.message.list") {
+        return { exitCode: 0, stdout: messageListResponse([]), stderr: "", timedOut: false };
+      }
+      if (op === "session.compact") {
+        const body = JSON.parse(args[args.indexOf("--data") + 1] ?? "{}") as Record<
+          string,
+          unknown
+        >;
+        compactBodies.push(body);
+        return {
+          exitCode: 0,
+          stdout: sessionCompactResponse({ id: String(body.id), delivery: "queue" }),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return { exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+    const cfg = cmdConfig({
+      direct: { verbosity: "summary" },
+      opencode: { poll_interval_ms: 5, turn_timeout_ms: 5000 },
+    });
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cfg,
+      logger: fakeLogger(),
+      turnDriver: runner.spawn,
+      apiExec,
+    });
+    seedSession("om_cbusy", "ses_cbusy");
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_cbusy_1",
+        root_id: "om_cbusy",
+        text: "长任务",
+        create_time: "1700000001",
+      }),
+    );
+    await runner.waitForCall(1);
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_cbusy_2",
+        root_id: "om_cbusy",
+        text: "/compact",
+        create_time: "1700000002",
+      }),
+    );
+    expect(compactBodies[0]?.delivery).toBe("queue");
+    expect(feishu.sent("om_cbusy").some((t) => t.includes("本轮结束后压缩"))).toBe(true);
+    runner.finish(0, [textEvent("done")]);
+    await mgr.whenIdle();
+    mgr.stop();
+
+    const feishu2 = new FakeFeishu();
+    const bodies2: Array<Record<string, unknown>> = [];
+    const mgr2 = new DirectSessionManager({
+      feishu: feishu2,
+      store,
+      config: () => cfg,
+      logger: fakeLogger(),
+      turnDriver: runner.spawn,
+      apiExec: async (args) => {
+        const op = args[2] ?? "";
+        if (op === "session.message.list") {
+          return { exitCode: 0, stdout: messageListResponse([]), stderr: "", timedOut: false };
+        }
+        if (op === "session.compact") {
+          const body = JSON.parse(args[args.indexOf("--data") + 1] ?? "{}") as Record<
+            string,
+            unknown
+          >;
+          bodies2.push(body);
+          return {
+            exitCode: 0,
+            stdout: sessionCompactResponse({ id: String(body.id), delivery: "steer" }),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return { exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
+      },
+    });
+    seedSession("om_carg", "ses_carg");
+    await mgr2.handleThreadMessage(
+      msg({
+        message_id: "om_carg_1",
+        root_id: "om_carg",
+        text: "/compact foo",
+        create_time: "1700000001",
+      }),
+    );
+    expect(bodies2).toHaveLength(0);
+    expect(feishu2.sent("om_carg").some((t) => t.includes("用法：/compact"))).toBe(true);
+    await mgr2.handleThreadMessage(
+      msg({
+        message_id: "om_carg_2",
+        root_id: "om_carg",
+        text: "/compact queue",
+        create_time: "1700000002",
+      }),
+    );
+    expect(bodies2[0]?.delivery).toBe("queue");
+    mgr2.stop();
+  });
+
+  it("/cmd compact routes to session.compact, reports failure, and watcher handles failed compaction and timeout", async () => {
+    const feishu = new FakeFeishu();
+    const calls: string[][] = [];
+    let compactMessages: Array<Record<string, unknown>> = [];
+    let compactBody: Record<string, unknown> = {};
+    const apiExec: ApiExecFn = async (args) => {
+      const op = args[2] ?? "";
+      calls.push(args);
+      if (op === "session.compact") {
+        compactBody = JSON.parse(args[args.indexOf("--data") + 1] ?? "{}") as Record<
+          string,
+          unknown
+        >;
+        return {
+          exitCode: 0,
+          stdout: sessionCompactResponse({ id: String(compactBody.id), delivery: "steer" }),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (op === "session.message.list") {
+        return {
+          exitCode: 0,
+          stdout: messageListResponse(compactMessages),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return { exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+    const cfg = cmdConfig({
+      direct: { verbosity: "summary" },
+      opencode: { poll_interval_ms: 2, turn_timeout_ms: 500 },
+    });
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cfg,
+      logger: fakeLogger(),
+      turnDriver: new FakeRunner().spawn,
+      apiExec,
+    });
+    seedSession("om_cf", "ses_cf");
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_cf_1",
+        root_id: "om_cf",
+        text: "/cmd compact",
+        create_time: "1700000001",
+      }),
+    );
+    expect(calls.some((a) => a.includes("session.compact"))).toBe(true);
+    expect(calls.some((a) => a.includes("session.command"))).toBe(false);
+    const requestId = String(compactBody.id);
+    compactMessages = [
+      compactionFailedMessage({
+        id: requestId,
+        time: { created: Date.now() },
+        error: { type: "compaction.failed", message: "blocked by provider" },
+      }),
+    ];
+    await waitFor(() =>
+      feishu.sent("om_cf").some((t) => t.includes("压缩失败：blocked by provider")),
+    );
+    mgr.stop();
+
+    const feishu2 = new FakeFeishu();
+    const mgr2 = new DirectSessionManager({
+      feishu: feishu2,
+      store,
+      config: () =>
+        cmdConfig({
+          direct: { verbosity: "summary" },
+          opencode: { poll_interval_ms: 2, turn_timeout_ms: 30 },
+        }),
+      logger: fakeLogger(),
+      turnDriver: new FakeRunner().spawn,
+      apiExec: async (args) => {
+        const op = args[2] ?? "";
+        if (op === "session.compact") {
+          const body = JSON.parse(args[args.indexOf("--data") + 1] ?? "{}") as Record<
+            string,
+            unknown
+          >;
+          return {
+            exitCode: 0,
+            stdout: sessionCompactResponse({ id: String(body.id) }),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        if (op === "session.message.list") {
+          return { exitCode: 0, stdout: messageListResponse([]), stderr: "", timedOut: false };
+        }
+        return { exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
+      },
+    });
+    seedSession("om_cto", "ses_cto");
+    await mgr2.handleThreadMessage(
+      msg({
+        message_id: "om_cto_1",
+        root_id: "om_cto",
+        text: "/compact",
+        create_time: "1700000001",
+      }),
+    );
+    await waitFor(() => feishu2.sent("om_cto").some((t) => t.includes("尚未收到压缩结果")));
+    mgr2.stop();
+  });
+
+  it("stops the compaction watcher silently on /new", async () => {
+    const feishu = new FakeFeishu();
+    let compactMessages: Array<Record<string, unknown>> = [];
+    let requestId = "";
+    const cfg = cmdConfig({
+      direct: { verbosity: "summary" },
+      opencode: { poll_interval_ms: 5, turn_timeout_ms: 5000 },
+    });
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cfg,
+      logger: fakeLogger(),
+      turnDriver: new FakeRunner().spawn,
+      apiExec: async (args) => {
+        const op = args[2] ?? "";
+        if (op === "session.compact") {
+          const body = JSON.parse(args[args.indexOf("--data") + 1] ?? "{}") as Record<
+            string,
+            unknown
+          >;
+          requestId = String(body.id);
+          return {
+            exitCode: 0,
+            stdout: sessionCompactResponse({ id: requestId }),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        if (op === "session.message.list") {
+          return {
+            exitCode: 0,
+            stdout: messageListResponse(compactMessages),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return { exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
+      },
+    });
+    seedSession("om_cnew", "ses_cnew");
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_cnew_1",
+        root_id: "om_cnew",
+        text: "/compact",
+        create_time: "1700000001",
+      }),
+    );
+    await mgr.handleThreadMessage(
+      msg({ message_id: "om_cnew_2", root_id: "om_cnew", text: "/new", create_time: "1700000002" }),
+    );
+    compactMessages = [
+      compactionCompletedMessage({ id: requestId, time: { created: Date.now() } }),
+    ];
+    await new Promise((r) => setTimeout(r, 20));
+    expect(feishu.cards.some((c) => JSON.stringify(c.card).includes("压缩完成"))).toBe(false);
+    mgr.stop();
+  });
+
+  it("/compact treats a 409 conflict as already requested", async () => {
+    const feishu = new FakeFeishu();
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () =>
+        resolveConfig(
+          {
+            workspace: { root: workdir },
+            opencode: { poll_interval_ms: 5, turn_timeout_ms: 5000 },
+            feishu: {
+              enabled: true,
+              direct: { projects: { tasking: workdir }, verbosity: "summary" },
+            },
+          },
+          "/tmp",
+          "p",
+        ),
+      logger: fakeLogger(),
+      turnDriver: new FakeRunner().spawn,
+      apiExec: async (args) => {
+        const op = args[2] ?? "";
+        if (op === "session.compact") {
+          return {
+            exitCode: 1,
+            stdout: conflictErrorOutput({ message: "compaction id conflict" }),
+            stderr: "HTTP 409 Conflict",
+            timedOut: false,
+          };
+        }
+        if (op === "session.message.list") {
+          return { exitCode: 0, stdout: messageListResponse([]), stderr: "", timedOut: false };
+        }
+        return { exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
+      },
+    });
+    seedSession("om_c409", "ses_c409");
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_c409_1",
+        root_id: "om_c409",
+        text: "/compact",
+        create_time: "1700000001",
+      }),
+    );
+    expect(feishu.sent("om_c409").some((t) => t.includes("已请求压缩"))).toBe(true);
+    expect(feishu.sent("om_c409").some((t) => t.includes("压缩请求失败"))).toBe(false);
+    mgr.stop();
+  });
+
+  it("/cmd compact validates args and /compact reports API failures without starting a watcher", async () => {
+    const feishu = new FakeFeishu();
+    let compactCalls = 0;
+    const mgr = new DirectSessionManager({
+      feishu,
+      store,
+      config: () => cmdConfig({ direct: { verbosity: "summary" } }),
+      logger: fakeLogger(),
+      turnDriver: new FakeRunner().spawn,
+      apiExec: async (args) => {
+        const op = args[2] ?? "";
+        if (op === "session.compact") {
+          compactCalls += 1;
+          return {
+            exitCode: 1,
+            stdout: commandNotFoundOutput({
+              _tag: "SessionNotFoundError",
+              message: "Session not found: ses_cerr",
+            }),
+            stderr: "HTTP 404 Not Found",
+            timedOut: false,
+          };
+        }
+        if (op === "session.message.list") {
+          return { exitCode: 0, stdout: messageListResponse([]), stderr: "", timedOut: false };
+        }
+        return { exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
+      },
+    });
+    seedSession("om_cerr", "ses_cerr");
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_cerr_1",
+        root_id: "om_cerr",
+        text: "/cmd compact foo",
+        create_time: "1700000001",
+      }),
+    );
+    expect(compactCalls).toBe(0);
+    expect(feishu.sent("om_cerr").some((t) => t.includes("用法：/compact"))).toBe(true);
+    await mgr.handleThreadMessage(
+      msg({
+        message_id: "om_cerr_2",
+        root_id: "om_cerr",
+        text: "/compact",
+        create_time: "1700000002",
+      }),
+    );
+    expect(compactCalls).toBe(1);
+    expect(feishu.sent("om_cerr").some((t) => t.includes("opencode 会话不存在"))).toBe(true);
+    mgr.stop();
   });
 });

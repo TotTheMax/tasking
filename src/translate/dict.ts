@@ -543,6 +543,34 @@ export const EXACT: Record<string, string> = {
     "/loop on [N] → arm auto-continue for the next task; /loop start continues now; /loop off disables",
   "/loop prompt <文本> → 设置续跑提示词（/loop prompt reset 恢复默认）":
     "/loop prompt <text> → set the continuation prompt (/loop prompt reset restores the default)",
+
+  "用法：/compact [steer|queue]": "Usage: /compact [steer|queue]",
+  "`/help` → 本帮助": "`/help` → This help",
+  "`/cmd` → 列出并执行 opencode 命令": "`/cmd` → List and run opencode commands",
+  "`/compact [steer|queue]` → 压缩当前会话上下文":
+    "`/compact [steer|queue]` → Compact the current session context",
+  "（无摘要内容）": "(no summary content)",
+  "🧹 压缩完成": "🧹 Compaction complete",
+  "压缩摘要（点击展开）": "Compaction summary (click to expand)",
+  "⚠️ 当前还没有 opencode 会话，请先发送一条消息创建会话后再使用命令。":
+    "⚠️ No opencode session yet — send a message to create one before using commands.",
+  "当前目录未发现 opencode 命令": "No opencode commands found in this directory",
+  "- 🧹 `compact` — 压缩当前会话上下文（/compact）":
+    "- 🧹 `compact` — Compact the current session context (/compact)",
+  "\n用法：直接发 `/<name> [参数]`；与 tasking 命令重名时用 `/cmd <name> [参数]`":
+    "\nUsage: send `/<name> [args]` directly; if it collides with a tasking command use `/cmd <name> [args]`",
+  "🧩 opencode 命令": "🧩 opencode commands",
+  "⏳ 已有压缩在进行中，完成后会通知。":
+    "⏳ A compaction is already in progress; you will be notified when it completes.",
+  "⚠️ opencode 会话不存在，可能已被清理。发送 /new 可开启新会话。":
+    "⚠️ The opencode session does not exist (it may have been cleaned up). Send /new to start a new session.",
+  未知错误: "unknown error",
+  "⚠️ 尚未收到压缩结果，可稍后查看 /status 或下一轮卡片。":
+    "⚠️ No compaction result received yet; check /status or the next turn card later.",
+  "/cmd → 列出并执行 opencode 命令（也可直接发 /<name> [参数]）":
+    "/cmd → list and run opencode commands (or send /<name> [args] directly)",
+  "/compact [steer|queue] → 压缩当前会话上下文":
+    "/compact [steer|queue] → compact the current session context",
 };
 
 export const PATTERNS: PatternRule[] = [
@@ -1449,6 +1477,62 @@ export const PATTERNS: PatternRule[] = [
   {
     re: new RegExp(`^${normalizeTemplate("用法：/loop ${verb} [N]（N 为 1–20 的整数）")}$`),
     en: "Usage: /loop $1 [N] (N is an integer from 1 to 20)",
+  },
+  {
+    re: new RegExp(
+      `^${normalizeTemplate("未知命令。tasking 命令见 /help（${names}），opencode 命令见 /cmd。")}$`,
+    ),
+    en: "Unknown command. Tasking commands: /help ($1); opencode commands: /cmd.",
+  },
+  {
+    re: new RegExp(`^${normalizeTemplate("${summary.slice(0, limit)}\n…（摘要过长已截断）")}$`),
+    en: "$1\n… (summary truncated)",
+  },
+  {
+    re: new RegExp(
+      `^${normalizeTemplate("未找到 opencode 命令 ${name}。发送 /cmd 查看可用命令。")}$`,
+    ),
+    en: "OpenCode command not found: $1. Send /cmd to view available commands.",
+  },
+  {
+    re: new RegExp(`^${normalizeTemplate("命令 ${name} 执行失败：${detail}")}$`),
+    en: "Command $1 failed: $2",
+  },
+  {
+    re: new RegExp(`^${normalizeTemplate("⚠️ 无法获取 opencode 命令列表：${detail}")}$`),
+    en: "⚠️ Failed to fetch opencode command list: $1",
+  },
+  {
+    re: new RegExp(`^${normalizeTemplate("目录：`${session.path}`")}$`),
+    en: "Directory: `$1`",
+  },
+  {
+    re: new RegExp(`^${normalizeTemplate("⚠️ 压缩请求失败：${detail}")}$`),
+    en: "⚠️ Compaction request failed: $1",
+  },
+  {
+    re: new RegExp(`^${normalizeTemplate("，当前上下文 ≈${formatTokens(rt.contextTokens)}")}$`),
+    en: ", current context ≈$1",
+  },
+  {
+    re: new RegExp(
+      `^${normalizeTemplate("⏳ 当前有回合在运行，已请求本轮结束后压缩${conflictNote}${ctx}。想立即压缩：/compact steer")}$`,
+    ),
+    en: "⏳ A turn is running; compaction requested after this turn$1. Compact now: /compact steer",
+  },
+  {
+    re: new RegExp(
+      `^${normalizeTemplate("🧹 已请求压缩${conflictNote}${ctx}。完成后会通知并展示摘要。")}$`,
+    ),
+    en: "🧹 Compaction requested$1. You will be notified with the summary when it completes.",
+  },
+  {
+    re: new RegExp(`^${normalizeTemplate("🧹 压缩完成\n\n${truncate(summary, 2000)}")}$`),
+    en: "🧹 Compaction complete\n\n$1",
+  },
+  {
+    re: new RegExp(`^${normalizeTemplate("🧹 压缩失败：${reason}")}$`),
+    en: "🧹 Compaction failed: $1",
   },
   {
     re: new RegExp(`^${normalizeTemplate('${style.bold("任务来源")}')}$`),

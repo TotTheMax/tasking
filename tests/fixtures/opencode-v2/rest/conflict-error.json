@@ -1,0 +1,5 @@
+{
+  "_tag": "ConflictError",
+  "message": "Compaction input ID conflicts with an existing durable record: msg_x",
+  "resource": "msg_x"
+}

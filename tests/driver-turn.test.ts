@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ApiExecFn, ApiExecResult } from "../src/driver/api-client.js";
+import { type ApiExecFn, type ApiExecResult, apiFailureInfo } from "../src/driver/api-client.js";
 import type { SessionMessage } from "../src/driver/session-ops.js";
 import { promptSession } from "../src/driver/session-ops.js";
 import {
@@ -11,6 +11,9 @@ import {
 } from "../src/driver/turn-driver.js";
 import {
   assistantMessage,
+  commandNotFoundOutput,
+  compactionCompletedMessage,
+  compactionFailedMessage,
   failedTurnMessages,
   idleMessage,
   interruptResponse,
@@ -927,6 +930,152 @@ describe("turn completion vs stale outcome (v2 keeps the last turn's outcome on 
     });
     expect(result.status).toBe("failed");
     expect(result.error).toContain("Step interrupted");
+  });
+});
+
+describe("runTurn command submission", () => {
+  it("submits a command via session.command, fires onSubmitted, and settles without a prompt anchor", async () => {
+    const turnMessages = messageListResponse([
+      idleMessage({ id: "idle_cmd", outcome: "succeeded" }),
+      assistantMessage({
+        id: "msg_cmd_reply",
+        content: [{ type: "text", text: "reviewed" }],
+        tokens: { input: 100, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: 10, completed: 20 },
+      }),
+    ]);
+    const { exec, calls } = scriptExec([
+      {
+        operation: "session.get",
+        respond: sessionGetResponse({
+          id: "ses_cmd",
+          outcome: null,
+          time: { created: 1, updated: 1, idle: 100 },
+        }),
+      },
+      { operation: "session.permission.list", respond: permissionListResponse([]) },
+      { operation: "session.message.list", respond: messageListResponse([]) },
+      { operation: "session.message.list", respond: turnMessages },
+      {
+        operation: "session.get",
+        respond: sessionGetResponse({
+          id: "ses_cmd",
+          outcome: "succeeded",
+          time: { created: 1, updated: 2, idle: 200 },
+        }),
+      },
+      { operation: "session.command", respond: "" },
+    ]);
+    let submitted = 0;
+    const result = await runTurn({
+      exec,
+      base: { command: "opencode" },
+      directory: "/w",
+      command: { name: "review", text: "HEAD~1" },
+      sessionId: "ses_cmd",
+      createOptions: { autoApprove: false },
+      pollIntervalMs: 1,
+      permissionTimeoutMs: 60000,
+      sleep: idleSleep,
+      onSubmitted: () => {
+        submitted += 1;
+        throw new Error("card post failed");
+      },
+    });
+    expect(result.status).toBe("succeeded");
+    expect(result.promptMessageId).toBeNull();
+    expect(calls).toContain("session.command");
+    expect(calls).not.toContain("session.prompt");
+    expect(calls).not.toContain("command.list");
+    expect(submitted).toBe(1);
+  });
+
+  it("throws a command submission failure and does not poll", async () => {
+    const calls: string[] = [];
+    const exec: ApiExecFn = async (args) => {
+      const op = args[2] ?? "";
+      calls.push(op);
+      if (op === "session.get") {
+        return {
+          exitCode: 0,
+          stdout: sessionGetResponse({ id: "ses_cmd", outcome: null }),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (op === "session.message.list") {
+        return { exitCode: 0, stdout: messageListResponse([]), stderr: "", timedOut: false };
+      }
+      if (op === "session.command") {
+        return {
+          exitCode: 1,
+          stdout: commandNotFoundOutput({ command: "nope", message: "Command not found: nope" }),
+          stderr: "HTTP 404 Not Found",
+          timedOut: false,
+        };
+      }
+      return { exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+    let submitted = 0;
+    const err = await runTurn({
+      exec,
+      base: { command: "opencode" },
+      directory: "/w",
+      command: { name: "nope", text: "" },
+      sessionId: "ses_cmd",
+      createOptions: { autoApprove: false },
+      pollIntervalMs: 1,
+      permissionTimeoutMs: 60000,
+      sleep: idleSleep,
+      onSubmitted: () => {
+        submitted += 1;
+      },
+    }).catch((e: unknown) => e);
+    expect(apiFailureInfo(err)?.tag).toBe("CommandNotFoundError");
+    expect(calls.filter((c) => c === "session.get")).toHaveLength(1);
+    expect(submitted).toBe(0);
+  });
+});
+
+describe("compaction usage accounting", () => {
+  it("counts completed compaction tokens once and emits step_usage without content events", () => {
+    const seen = new Map<string, string>();
+    const messages: SessionMessage[] = [
+      compactionCompletedMessage({ id: "msg_comp_1" }) as unknown as SessionMessage,
+    ];
+    const first = diffMessagesToEvents(messages, seen);
+    expect(first.usage).toEqual({ input_tokens: 12000, output_tokens: 850, total_tokens: 13150 });
+    expect(first.events).toEqual([
+      {
+        type: "step_usage",
+        usage: { input_tokens: 12000, output_tokens: 850, total_tokens: 13150 },
+      },
+    ]);
+    expect(first.contextTokens).toBe(0);
+    const second = diffMessagesToEvents(messages, seen);
+    expect(second.usage).toEqual({ input_tokens: 0, output_tokens: 0, total_tokens: 0 });
+    expect(second.events).toEqual([]);
+  });
+
+  it("counts failed compaction tokens once", () => {
+    const seen = new Map<string, string>();
+    const messages: SessionMessage[] = [
+      compactionFailedMessage({ id: "msg_comp_failed" }) as unknown as SessionMessage,
+    ];
+    const first = diffMessagesToEvents(messages, seen);
+    expect(first.usage.total_tokens).toBe(13150);
+    expect(first.events.map((e) => e.type)).toEqual(["step_usage"]);
+    expect(diffMessagesToEvents(messages, seen).usage.total_tokens).toBe(0);
+  });
+
+  it("ignores non-settled compaction messages", () => {
+    const seen = new Map<string, string>();
+    const messages = [
+      compactionCompletedMessage({ id: "msg_comp_running", status: "running" }),
+    ] as unknown as SessionMessage[];
+    const diff = diffMessagesToEvents(messages, seen);
+    expect(diff.usage.total_tokens).toBe(0);
+    expect(diff.events).toEqual([]);
   });
 });
 

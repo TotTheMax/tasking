@@ -1,0 +1,30 @@
+{
+  "data": [
+    {
+      "id": "msg_compact_completed_1",
+      "time": {
+        "created": 1797000001000
+      },
+      "type": "compaction",
+      "status": "completed",
+      "reason": "manual",
+      "model": {
+        "id": "deepseek-v4.1-flash",
+        "providerID": "opencode-go",
+        "variant": "default"
+      },
+      "summary": "## Objective\nFinish the migration.\n\n## Next Move\n- Run the tests.",
+      "recent": "recent transcript",
+      "cost": 0.02,
+      "tokens": {
+        "input": 12000,
+        "output": 850,
+        "reasoning": 300,
+        "cache": {
+          "read": 9000,
+          "write": 0
+        }
+      }
+    }
+  ]
+}

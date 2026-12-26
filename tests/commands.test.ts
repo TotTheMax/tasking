@@ -1,14 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
+  DIRECT_COMMAND_HELP_ENTRIES,
+  DIRECT_RESERVED_COMMANDS,
   HELP_TEXT,
   buildBridgedCommentBody,
+  directCommandHelpLines,
+  directUnknownCommandText,
   hasSentinel,
   isCommand,
+  isDirectReservedCommand,
   isHelp,
   parseAgent,
   parseChat,
+  parseCmd,
+  parseCompact,
   parseIssue,
   parseLoop,
+  parseSlashCommand,
   parseState,
   renderForwardedComment,
 } from "../src/bridge/commands.js";
@@ -288,5 +296,72 @@ describe("parseChat", () => {
       isPath: false,
       message: "line1\nline2",
     });
+  });
+});
+
+describe("direct opencode command parsing", () => {
+  it("splits slash command name and raw args at the first whitespace", () => {
+    expect(parseSlashCommand('/review "src/a b.ts" HEAD~1')).toEqual({
+      token: "/review",
+      name: "review",
+      args: '"src/a b.ts" HEAD~1',
+    });
+    expect(parseSlashCommand("/team/review HEAD~1")).toEqual({
+      token: "/team/review",
+      name: "team/review",
+      args: "HEAD~1",
+    });
+    expect(parseSlashCommand("/review")).toEqual({ token: "/review", name: "review", args: "" });
+    expect(parseSlashCommand("/reviewer x")).toMatchObject({ name: "reviewer" });
+    expect(parseSlashCommand("hello")).toBeNull();
+    expect(parseSlashCommand("/")).toBeNull();
+  });
+
+  it("parses /cmd into list or run and strips extra leading slashes from the name", () => {
+    expect(parseCmd("/cmd")).toEqual({ kind: "list" });
+    expect(parseCmd("/cmd   ")).toEqual({ kind: "list" });
+    expect(parseCmd("/cmd review HEAD~1")).toEqual({
+      kind: "run",
+      name: "review",
+      args: "HEAD~1",
+    });
+    expect(parseCmd("/cmd /review HEAD~1")).toEqual({
+      kind: "run",
+      name: "review",
+      args: "HEAD~1",
+    });
+    expect(parseCmd("/command review")).toBeNull();
+  });
+
+  it("parses /compact delivery overrides and rejects unknown args", () => {
+    expect(parseCompact("/compact")).toEqual({ kind: "request", delivery: null });
+    expect(parseCompact("/compact steer")).toEqual({ kind: "request", delivery: "steer" });
+    expect(parseCompact("/compact queue")).toEqual({ kind: "request", delivery: "queue" });
+    expect(parseCompact("/compact foo")).toMatchObject({ kind: "invalid" });
+    expect(parseCompact("/compactx")).toBeNull();
+  });
+
+  it("keeps a single reserved command list that derives help and unknown-command text", () => {
+    expect(DIRECT_RESERVED_COMMANDS).toContain("/cmd");
+    expect(DIRECT_RESERVED_COMMANDS).toContain("/compact");
+    expect(DIRECT_RESERVED_COMMANDS).toContain("/agent");
+    expect(isDirectReservedCommand("/cmd")).toBe(true);
+    expect(isDirectReservedCommand("/review")).toBe(false);
+    const fromEntries = DIRECT_COMMAND_HELP_ENTRIES.flatMap((entry) =>
+      entry.names.map((name) => `/${name}`),
+    );
+    expect(
+      [...DIRECT_RESERVED_COMMANDS].sort(),
+      "help entries and reserved dispatch list drifted",
+    ).toEqual([...fromEntries].sort());
+    const lines = directCommandHelpLines();
+    expect(lines.join("\n")).toContain("/cmd");
+    expect(lines.join("\n")).toContain("/compact");
+    const unknown = directUnknownCommandText();
+    expect(unknown).toContain("/help");
+    expect(unknown).toContain("/cmd");
+    for (const name of DIRECT_RESERVED_COMMANDS.filter((n) => n !== "/?")) {
+      expect(unknown).toContain(name);
+    }
   });
 });

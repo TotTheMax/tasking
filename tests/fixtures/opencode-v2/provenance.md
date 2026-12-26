@@ -37,3 +37,12 @@
 | `model-list.json` | `model.list` 响应：`data` 为 `Model.Info[]`，按发布时间倒序。captured 后裁剪：原始载荷 560 条/444KB，保留代表性子集 32 条（最新发布 top20 + 各 provider 代表 + 带 variants + 免费），**条目字段形状未改**；envelope `location` 剥除与其余 rest fixture 一致 |
 
 抓取方式：临时工作区（含 `ask` 规则）建会话 → 提交 shell 任务 → 逐项 `opencode api …` 落盘（含待审批、完成、中断、更新、删除）；脚本见 `openspec/changes/opencode-v2-adaptation/capture-live-v2.sh` 的同类做法。
+| `command-list.json` | captured | `command.list [location[directory]]`（2026-12-15，opencode 2.3.0，tasking 仓库目录）：`{location, data:[{name,description}]}`；含内置 init/review/goal 与本地/插件命令，证明返回只有 name/description |
+| `command-not-found.json` | captured | `session.command` 不存在的命令名：stdout `{_tag:"CommandNotFoundError",command,message}` + stderr `HTTP 404 Not Found` |
+| `session-compact.json` | documented | `session.compact` 成功响应（OpenAPI `Session.Inbox.Compaction` 形状：`{data:{id,sessionID,time{created},type:"compaction",payload:{},delivery}}`）；未真机执行避免真实摘要模型调用，首次真机接触后升级 captured |
+| `message-list-compaction-completed.json` | documented | `session.message.list` 中 completed compaction 消息（OpenAPI `Session.Message.Compaction.Completed`：`status/reason/summary/recent/tokens/cost/model`）；首次真机 contact 后升级 captured |
+| `message-list-compaction-failed.json` | documented | `session.message.list` 中 failed compaction 消息（OpenAPI `Session.Message.Compaction.Failed`：`status/reason/error/tokens/cost`） |
+| `conflict-error.json` | documented | 409 冲突响应（OpenAPI `ConflictErrorEncoded`：`{_tag:"ConflictError",message,resource?}`）；未真机触发 409，首次接触后升级 captured |
+| `session-get-agent.json` | captured | 2026-12-15 真机 `session.get`（opencode 2.3.0）：`data.agent:"build"`，证实会话级 agent 字段形状（用于命令后重同步） |
+
+| `session-create-agent.json` | captured | 2026-12-15 真机 `session.create`（opencode 2.3.0）：响应**不含** `agent` 字段，证明 `createSession` 必须容忍 `agent` 缺失（只有 `session.get` 带 agent） |

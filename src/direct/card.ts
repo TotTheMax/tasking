@@ -64,6 +64,37 @@ export interface CompletionCardInput {
   note: string;
 }
 
+export function buildCompactionSummaryCard(summary: string): unknown {
+  const limit = 12000;
+  const text =
+    summary.length > limit
+      ? `${summary.slice(0, limit)}\n…（摘要过长已截断）`
+      : summary === ""
+        ? "（无摘要内容）"
+        : summary;
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      template: "blue",
+      title: { tag: "plain_text", content: "🧹 压缩完成" },
+    },
+    body: {
+      elements: [
+        {
+          tag: "collapsible_panel",
+          expanded: false,
+          header: {
+            title: { tag: "markdown", content: "压缩摘要（点击展开）" },
+          },
+          border: { color: "grey", corner_radius: "5px" },
+          elements: [{ tag: "markdown", content: text }],
+        },
+      ],
+    },
+  };
+}
+
 export function buildCompletionCard(input: CompletionCardInput): unknown {
   const footer = [input.statsLine, input.note].filter((part) => part.trim() !== "").join("\n");
   const content = footer === "" ? input.answer : `${input.answer}\n\n${footer}`;

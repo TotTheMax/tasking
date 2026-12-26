@@ -56,6 +56,41 @@ export function describeApiCommand(spec: {
 
 export class ApiError extends TaskingError {}
 
+export interface ApiFailureInfo {
+  tag: string | null;
+  status: number | null;
+  apiMessage: string | null;
+}
+
+export function parseApiFailure(stdout: string, stderr: string): ApiFailureInfo {
+  let tag: string | null = null;
+  let apiMessage: string | null = null;
+  const trimmed = stdout.trim();
+  if (trimmed !== "") {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof parsed._tag === "string" && parsed._tag !== "") tag = parsed._tag;
+      if (typeof parsed.message === "string" && parsed.message !== "") apiMessage = parsed.message;
+    } catch {
+      void 0;
+    }
+  }
+  const statusMatch = /HTTP\s+(\d{3})/.exec(stderr);
+  const status = statusMatch?.[1] !== undefined ? Number(statusMatch[1]) : null;
+  return { tag, status, apiMessage };
+}
+
+export function apiFailureInfo(error: unknown): ApiFailureInfo | null {
+  if (!(error instanceof ApiError)) return null;
+  const details = error.details as Record<string, unknown> | null | undefined;
+  if (!details || typeof details !== "object") return null;
+  const tag = typeof details.tag === "string" ? details.tag : null;
+  const status = typeof details.status === "number" ? details.status : null;
+  const apiMessage = typeof details.apiMessage === "string" ? details.apiMessage : null;
+  if (tag === null && status === null && apiMessage === null) return null;
+  return { tag, status, apiMessage };
+}
+
 export async function execApi(
   spec: ApiCallSpec,
   exec: ApiExecFn,
@@ -69,10 +104,18 @@ export async function execApi(
     });
   }
   if (res.exitCode !== 0) {
+    const failure = parseApiFailure(res.stdout, res.stderr);
     throw new ApiError(
       "opencode_api_error",
-      `opencode api ${spec.operation} failed (exit ${res.exitCode ?? "?"}): ${res.stderr.trim().slice(0, 500)}`,
-      { stderr: res.stderr, exitCode: res.exitCode },
+      `opencode api ${spec.operation} failed (exit ${res.exitCode ?? "?"}): ${(failure.apiMessage ?? res.stderr).trim().slice(0, 500)}`,
+      {
+        stderr: res.stderr,
+        stdout: res.stdout,
+        exitCode: res.exitCode,
+        tag: failure.tag,
+        status: failure.status,
+        apiMessage: failure.apiMessage,
+      },
     );
   }
   const stdout = res.stdout.trim();
